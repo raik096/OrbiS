@@ -107,6 +107,7 @@ class OverpassAPI {
       wikipedia: tags.wikipedia || tags['wikipedia:it'] || null,
       wikidata: tags.wikidata || null,
       website: tags.website || tags.url || null,
+      osmUrl: `https://www.openstreetmap.org/${el.type}/${el.id}`,
       source: 'overpass',
       tags,
     };

@@ -7,6 +7,7 @@
 import WikipediaAPI from './api/wikipedia.js';
 import OverpassAPI from './api/overpass.js';
 import WikidataAPI from './api/wikidata.js';
+import NominatimAPI from './api/nominatim.js';
 import Geolocation from './geolocation.js';
 
 /**
@@ -48,6 +49,7 @@ class POIManager {
     this.wikipedia = new WikipediaAPI('it');
     this.overpass = new OverpassAPI();
     this.wikidata = new WikidataAPI();
+    this.nominatimAPI = new NominatimAPI();
     this.pois = [];
     this.listeners = [];
   }
@@ -116,6 +118,73 @@ class POIManager {
   }
 
   /**
+   * Generates a comprehensive summary of the area based on location and POIs.
+   * @param {number} lat 
+   * @param {number} lon 
+   * @param {number} radius 
+   * @param {Array} pois 
+   * @returns {Promise<Object>} The summary object containing city, wikiSummary, and algorithmic text
+   */
+  async generateAreaSummary(lat, lon, radius, pois) {
+    let summary = {
+      city: null,
+      wikiSummary: null,
+      algorithmicSummary: null
+    };
+
+    if (!pois || pois.length === 0) {
+      summary.algorithmicSummary = `Non abbiamo trovato punti di interesse documentati nel raggio di ${radius} metri.`;
+      return summary;
+    }
+
+    // 1. Generate algorithmic summary
+    const total = pois.length;
+    const categories = {};
+    pois.forEach(p => {
+      categories[p.category] = (categories[p.category] || 0) + 1;
+    });
+
+    const topCategories = Object.entries(categories)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([cat, count]) => `${count} ${CATEGORY_LABELS[cat] ? CATEGORY_LABELS[cat].toLowerCase() : 'luoghi'}`)
+      .join(' e ');
+
+    const closest = pois[0]; // POIs are already sorted by distance
+    
+    let text = `Nel raggio di ${radius} metri intorno a te ci sono ${total} punti di interesse storico o culturale. `;
+    if (topCategories) {
+      text += `La zona è caratterizzata principalmente da ${topCategories}. `;
+    }
+    if (closest) {
+      const dist = Geolocation.formatDistance(closest.distance);
+      text += `Il luogo più vicino a te è ${closest.name} (a ${dist}).`;
+    }
+    
+    summary.algorithmicSummary = text;
+
+    // 2. Fetch City context
+    try {
+      const city = await this.nominatimAPI.getCityFromCoordinates(lat, lon);
+      if (city) {
+        summary.city = city;
+        // Get Wikipedia summary for the city
+        const cityWiki = await this.wikipedia.searchPOI(city, lat, lon);
+        if (cityWiki && cityWiki.length > 0) {
+          const wikiDetails = await this.wikipedia.getArticleSummary(cityWiki[0].title);
+          if (wikiDetails && wikiDetails.extract) {
+            summary.wikiSummary = wikiDetails.extract;
+          }
+        }
+      }
+    } catch (e) {
+      console.warn("Failed to generate city context:", e);
+    }
+
+    return summary;
+  }
+
+  /**
    * Subscribe to POI updates.
    * @param {Function} listener
    * @returns {Function} unsubscribe
@@ -170,6 +239,7 @@ class POIManager {
         wikiTitle: null,
         wikiUrl: null,
         wikidataId: osm.wikidata,
+        osmUrl: osm.osmUrl,
         website: osm.website,
         fullExtract: null,
         htmlExtract: null,

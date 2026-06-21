@@ -21,7 +21,7 @@ class OrbiSApp {
     this.poiList = new POIList();
 
     this.currentPosition = null;
-    this.searchRadius = 100; // Default radius in meters (user requested 50-150m)
+    this.searchRadius = 300; // Default radius in meters
     this.isLoading = false;
   }
 

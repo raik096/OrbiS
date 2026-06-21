@@ -197,29 +197,75 @@ class DetailPanel {
       `;
     }
 
-    // Wikipedia link
-    let wikiLinkHTML = '';
+    // Fonti (Sources)
+    let sourcesHTML = `
+      <div class="detail-section" style="margin-top: 32px; border-top: 1px solid rgba(255, 255, 255, 0.06); padding-top: 24px;">
+        <div class="detail-section-title">
+          ${Icons.info}
+          <span>Fonti dei Dati</span>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 8px;">
+    `;
+
     if (poi.wikiUrl) {
-      wikiLinkHTML = `
-        <a href="${poi.wikiUrl}" target="_blank" rel="noopener noreferrer" class="detail-wiki-link">
+      sourcesHTML += `
+        <a href="${poi.wikiUrl}" target="_blank" rel="noopener noreferrer" class="detail-wiki-link" style="margin-top: 8px;">
           ${Icons.wikipedia}
-          <span>Leggi su Wikipedia</span>
+          <span>Articolo Wikipedia</span>
           <span class="arrow">${Icons.externalLink}</span>
         </a>
       `;
     }
 
-    // Website link
-    let websiteLinkHTML = '';
+    if (poi.wikidataId) {
+      sourcesHTML += `
+        <a href="https://www.wikidata.org/wiki/${poi.wikidataId}" target="_blank" rel="noopener noreferrer" class="detail-wiki-link" style="margin-top: 8px;">
+          <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
+            <path d="M11 2h2v20h-2zM5 6h2v16H5zM17 6h2v16h-2zM1 10h2v12H1zM21 10h2v12h-2z"/>
+          </svg>
+          <span>Dati Wikidata</span>
+          <span class="arrow">${Icons.externalLink}</span>
+        </a>
+      `;
+    }
+
+    if (poi.osmUrl) {
+      sourcesHTML += `
+        <a href="${poi.osmUrl}" target="_blank" rel="noopener noreferrer" class="detail-wiki-link" style="margin-top: 8px;">
+          <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
+            <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path d="M8 8l8 8M16 8l-8 8" stroke="currentColor" stroke-width="2"/>
+          </svg>
+          <span>Mappa OpenStreetMap</span>
+          <span class="arrow">${Icons.externalLink}</span>
+        </a>
+      `;
+    }
+
     if (poi.website) {
-      websiteLinkHTML = `
-        <a href="${poi.website}" target="_blank" rel="noopener noreferrer" class="detail-wiki-link" style="margin-top: 8px;">
+      sourcesHTML += `
+        <a href="${poi.website}" target="_blank" rel="noopener noreferrer" class="detail-wiki-link" style="margin-top: 8px; border-color: var(--color-accent); background: var(--color-accent-subtle);">
           ${Icons.externalLink}
-          <span>Sito web ufficiale</span>
+          <span>Sito Web Ufficiale</span>
           <span class="arrow">${Icons.arrowRight}</span>
         </a>
       `;
     }
+
+    // Aggiungo il link per la ricerca libera sul web
+    const searchQuery = encodeURIComponent(`${poi.name} storia turismo`);
+    sourcesHTML += `
+      <a href="https://www.google.com/search?q=${searchQuery}" target="_blank" rel="noopener noreferrer" class="detail-wiki-link" style="margin-top: 8px; border-color: #4285f4; background: rgba(66, 133, 244, 0.1);">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <span>Cerca articoli sul Web</span>
+        <span class="arrow">${Icons.externalLink}</span>
+      </a>
+    `;
+
+    sourcesHTML += `</div></div>`;
 
     this.element.innerHTML = `
       <div class="detail-header">
@@ -262,8 +308,7 @@ class DetailPanel {
 
         ${metadataHTML}
         ${descriptionHTML}
-        ${wikiLinkHTML}
-        ${websiteLinkHTML}
+        ${sourcesHTML}
       </div>
     `;
 
