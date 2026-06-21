@@ -1,0 +1,26 @@
+{
+  "name": "OrbiS — La storia intorno a te",
+  "short_name": "OrbiS",
+  "description": "Guida turistica geolocalizzata. Scopri la storia e i punti di interesse intorno a te con dati da Wikipedia e OpenStreetMap.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#1a1a2e",
+  "background_color": "#0f0f1a",
+  "lang": "it",
+  "icons": [
+    {
+      "src": "icons/icon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icons/icon-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["travel", "education", "navigation"]
+}

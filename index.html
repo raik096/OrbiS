@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+
+  <!-- SEO & Meta -->
+  <title>OrbiS — La storia intorno a te</title>
+  <meta name="description" content="OrbiS è la tua guida turistica geolocalizzata. Scopri la storia, i monumenti e i punti di interesse culturale intorno a te con dati da Wikipedia, OpenStreetMap e Wikidata.">
+  <meta name="theme-color" content="#1a1a2e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="OrbiS">
+
+  <!-- Open Graph -->
+  <meta property="og:title" content="OrbiS — La storia intorno a te">
+  <meta property="og:description" content="Guida turistica geolocalizzata. Scopri la storia e i punti di interesse culturale intorno a te.">
+  <meta property="og:type" content="website">
+
+  <!-- PWA -->
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192x192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192x192.png">
+
+  <!-- Leaflet CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin="">
+
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Almendra:ital,wght@0,400;0,700;1,400;1,700&family=MedievalSharp&display=swap" rel="stylesheet">
+
+  <!-- App CSS -->
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app">
+
+    <!-- ============================================
+         SPLASH SCREEN
+         ============================================ -->
+    <div id="splash-screen">
+      <!-- Animated particles -->
+      <div class="splash-particles">
+        <div class="splash-particle"></div>
+        <div class="splash-particle"></div>
+        <div class="splash-particle"></div>
+        <div class="splash-particle"></div>
+        <div class="splash-particle"></div>
+        <div class="splash-particle"></div>
+        <div class="splash-particle"></div>
+        <div class="splash-particle"></div>
+      </div>
+
+      <!-- Logo -->
+      <img src="icons/icon-192x192.png" alt="OrbiS Logo" class="splash-logo" width="120" height="120">
+
+      <!-- Title -->
+      <h1 class="splash-title">OrbiS</h1>
+      <p class="splash-tagline">La storia intorno a te</p>
+
+      <!-- CTA Button -->
+      <button class="splash-btn" id="btn-explore" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"/>
+          <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>
+        </svg>
+        <span>Esplora</span>
+      </button>
+
+      <!-- Error message -->
+      <div class="splash-error" role="alert"></div>
+    </div>
+
+    <!-- ============================================
+         MAP
+         ============================================ -->
+    <div id="map-container">
+      <div id="map"></div>
+    </div>
+
+    <!-- ============================================
+         MAP CONTROLS
+         ============================================ -->
+
+    <!-- Loading indicator -->
+    <div class="loading-indicator" aria-live="polite">
+      <div class="loading-spinner"></div>
+      <span>Caricamento punti di interesse…</span>
+    </div>
+
+    <!-- Radius control -->
+    <div class="radius-indicator" id="radius-control">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+        <circle cx="12" cy="12" r="2"/>
+        <circle cx="12" cy="12" r="6"/>
+        <circle cx="12" cy="12" r="10"/>
+      </svg>
+      <span>Raggio: <strong id="radius-value">100m</strong></span>
+      <input
+        type="range"
+        id="radius-slider"
+        min="50"
+        max="150"
+        step="10"
+        value="100"
+        aria-label="Raggio di ricerca"
+        style="width: 80px; accent-color: var(--color-accent); cursor: pointer;"
+      >
+    </div>
+
+    <!-- Right controls -->
+    <div class="map-controls">
+      <button class="map-btn" id="btn-list" aria-label="Mostra lista punti di interesse" title="Lista POI"></button>
+      <button class="map-btn" id="btn-reload" aria-label="Ricarica punti di interesse" title="Ricarica"></button>
+    </div>
+
+    <!-- Locate button -->
+    <button class="map-btn" id="btn-locate" aria-label="Centra sulla mia posizione" title="La mia posizione"></button>
+
+    <!-- ============================================
+         BOTTOM SHEET (POI List)
+         ============================================ -->
+    <div id="bottom-sheet" class="collapsed">
+      <div class="sheet-handle" role="button" aria-label="Trascina per espandere">
+        <div class="sheet-handle-bar"></div>
+      </div>
+      <div class="sheet-content">
+        <!-- POI list will be rendered here by poi-list.js -->
+      </div>
+    </div>
+
+    <!-- ============================================
+         DETAIL PANEL
+         ============================================ -->
+    <div id="detail-panel" role="dialog" aria-label="Dettagli punto di interesse">
+      <!-- Content rendered dynamically by detail-panel.js -->
+    </div>
+
+  </div>
+
+  <!-- Leaflet JS -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""></script>
+
+  <!-- App JS (ES Modules) -->
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
