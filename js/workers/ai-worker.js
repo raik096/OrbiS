@@ -1,70 +1,82 @@
 /**
- * OrbiS AI summarization worker.
+ * OrbiS AI summarization worker — @xenova/transformers v2.17.2
  *
- * The worker keeps Transformers.js off the Leaflet UI thread. The model is
- * created through a singleton promise, so concurrent popup requests share one
- * download/load and later requests reuse the cached pipeline.
+ * Vite ES-module worker compatibility notes
+ * ─────────────────────────────────────────
+ * @xenova/transformers wraps onnxruntime-web (ORT). Inside a Vite-bundled
+ * ES-module Worker the ORT backend registry is NOT fully populated at module
+ * evaluation time. Any attempt to read or write env.backends.onnx.wasm at the
+ * module top-level fires before ORT's own initializer has run, resulting in:
  *
- * Model: Xenova/mt5-small
- *   A multilingual T5 variant trained on 101 languages including Italian.
- *   It produces significantly better Italian output than t5-small, which was
- *   only pretrained on English text.
+ *   TypeError: can't access property 'registerBackend', o is undefined
  *
- * Android WebView memory hardening:
- *   dtype: 'q8' forces 8-bit quantization via ONNX Runtime Web, cutting peak
- *   RAM usage from ~300 MB → ~75 MB. This is the single most important change
- *   for surviving the Android WebView process memory ceiling (~512 MB including
- *   the OS overhead, Leaflet, tile cache, and JS heap).
- *
- *   If even q8 allocation fails (OOM on very low-end devices), the worker
- *   catches the error and emits a 'model_oom' message. ai-worker-bus.js then
- *   routes all pending requests to a synchronous template-based fallback so
- *   the user always sees a result — never a blank card.
+ * The three-part fix:
+ *   1. env.allowLocalWasmCheck = false   — top-level, SAFE. Prevents a
+ *      synchronous URL probe that also fires before ORT is ready.
+ *   2. env.backends.onnx.wasm.proxy = false  — deferred, inside a function
+ *      called right before pipeline(). This is the CRITICAL flag. Without it
+ *      ORT attempts to create a SharedArrayBuffer multi-thread proxy inside the
+ *      worker, which calls registerBackend() on the still-empty registry.
+ *   3. env.backends.onnx.wasm.numThreads = 1 + simd = false — also deferred,
+ *      reduces memory pressure and avoids SIMD feature-detection crashes on
+ *      older Android WebViews.
  */
 
 import { env, pipeline } from '@xenova/transformers';
 
 // ---------------------------------------------------------------------------
-// Environment configuration
+// Step 1 — Top-level env flags (SAFE at module evaluation time)
 // ---------------------------------------------------------------------------
 
-env.allowLocalModels = false;
+env.allowLocalModels    = false;
+env.allowLocalWasmCheck = false;   // Stop the WASM URL probe that fires too early
+env.useBrowserCache     = true;    // Uses Cache API, not localStorage → Android safe
 
-// useBrowserCache = true: Transformers.js uses the Cache API (not localStorage).
-// This survives Android storage pressure events and APK reinstalls when
-// capacitor.config.json has server.androidScheme:'https' (stable origin).
-env.useBrowserCache = true;
-
-// Safely set WASM thread count.
+// ---------------------------------------------------------------------------
+// Step 2 — Lazy backend configuration (deferred until right before pipeline())
 //
-// WHY try/catch?
-// In a Vite-bundled Web Worker the @xenova/transformers module is evaluated
-// before the ONNX Runtime Web's internal backend registry is fully populated.
-// Accessing env.backends.onnx.wasm synchronously at module top-level can
-// throw "can't access property 'registerBackend', o is undefined" on some
-// bundler/runtime combinations. The try/catch makes this non-fatal — ONNX
-// will fall back to its default thread count (which is already 1 on mobile).
-try {
-  env.backends.onnx.wasm.numThreads = 1;
-} catch (_) {
-  // Non-fatal — ONNX Runtime Web will use its default (1 thread on mobile)
+// Called synchronously at the START of getSummarizer(), before any await.
+// By that point ORT's module initializer has run and env.backends is populated.
+// ---------------------------------------------------------------------------
+
+function _configureOrtBackends() {
+  try {
+    const wasm = env.backends?.onnx?.wasm;
+    if (!wasm) return; // ORT not yet ready — will be called again next attempt
+
+    // proxy: false  ← THE KEY FIX
+    // When proxy is true (ORT's default inside workers), it creates a
+    // SharedArrayBuffer-based multi-thread coordinator and calls registerBackend()
+    // on the registry before it's fully built → crash. Disabling the proxy
+    // forces ORT to run single-threaded in the worker itself, which is correct.
+    wasm.proxy      = false;
+
+    // numThreads: 1  — single thread is both safer and equally fast for small
+    // models on mobile. Multiple threads mean more WASM heap → higher OOM risk.
+    wasm.numThreads = 1;
+
+    // simd: false  — disables SIMD auto-detection. Some older Android WebViews
+    // report SIMD support but crash when SIMD code actually executes. Disabling
+    // it picks the scalar WASM path which is universally supported.
+    wasm.simd       = false;
+
+  } catch (_) {
+    // Non-fatal: if backends is still not ready, ORT will use its own defaults.
+    // The proxy:false setting is the important one; the others are optional.
+  }
 }
 
-const TASK = 'summarization';
+// ---------------------------------------------------------------------------
+// Model configuration
+// ---------------------------------------------------------------------------
+
+const TASK     = 'summarization';
 const MODEL_ID = 'Xenova/mt5-small';
 
 /**
- * Pipeline options for @xenova/transformers v2.x
- *
- * quantized: true
- *   Loads the int8-quantized ONNX model (the "_quantized" variant from
- *   HuggingFace Hub). Memory footprint:
- *     quantized: false (default) → ~290 MB peak  ← Android kills this
- *     quantized: true            → ~75 MB peak   ← safe on Android 10+
- *
- * NOTE: 'dtype' and 'device' are @huggingface/transformers v3+ options.
- *   Using them in v2.x causes "registerBackend is undefined" and crashes
- *   the worker before any model can load. Do NOT add them back.
+ * quantized: true  → loads the int8-quantized ONNX model variant.
+ * Peak RAM: ~75 MB vs ~290 MB for the default fp32 model.
+ * This is the correct v2.x quantization API (v3 uses dtype:'q8').
  */
 const PIPELINE_OPTIONS = {
   quantized: true,
@@ -73,21 +85,23 @@ const PIPELINE_OPTIONS = {
 /**
  * Generation options tuned for mt5-small Italian output.
  *
- * - max_new_tokens:       80   — enough for 2-3 Italian sentences
- * - min_new_tokens:       20   — avoids degenerate one-word outputs
- * - no_repeat_ngram_size: 4    — mt5 is more repetition-prone than t5; 4-gram
- *                               penalty gives cleaner prose than the t5 value of 3
- * - early_stopping:       true — stop at first EOS token; prevents padding artifacts
- * - num_beams:            2    — light beam search for better coherence without
- *                               blowing the on-device compute budget
+ * max_new_tokens: 80    — enough for 2-3 Italian sentences
+ * min_new_tokens: 20    — avoids degenerate one-word outputs
+ * no_repeat_ngram_size: 4  — mt5 is prone to phrase repetition; 4-gram penalty fixes it
+ * early_stopping: true  — stop at first EOS; prevents padding artifacts
+ * num_beams: 2          — light beam search for coherence without killing mobile perf
  */
 const SUMMARY_OPTIONS = {
-  max_new_tokens: 80,
-  min_new_tokens: 20,
-  no_repeat_ngram_size: 4,
-  early_stopping: true,
-  num_beams: 2,
+  max_new_tokens       : 80,
+  min_new_tokens       : 20,
+  no_repeat_ngram_size : 4,
+  early_stopping       : true,
+  num_beams            : 2,
 };
+
+// ---------------------------------------------------------------------------
+// Pipeline singleton
+// ---------------------------------------------------------------------------
 
 let summarizerPromise = null;
 
@@ -96,59 +110,63 @@ function emit(type, payload = {}) {
 }
 
 function getSummarizer() {
-  if (!summarizerPromise) {
-    summarizerPromise = pipeline(TASK, MODEL_ID, {
-      ...PIPELINE_OPTIONS,
-      progress_callback: (event) => {
-        emit('progress', {
-          status: event.status,
-          progress: Number.isFinite(event.progress) ? event.progress : null,
-          file: event.file || event.name || '',
-          model: MODEL_ID,
-        });
-      },
-    })
-      .then((summarizer) => {
-        emit('model_ready', { model: MODEL_ID });
-        return summarizer;
-      })
-      .catch((error) => {
-        summarizerPromise = null;
+  if (summarizerPromise) return summarizerPromise;
 
-        // Detect WebAssembly OOM specifically — Android WebViews throw a
-        // RangeError with "WebAssembly.Memory" or "out of memory" in the message.
-        const msg = error?.message || '';
-        const isOOM =
-          msg.toLowerCase().includes('out of memory') ||
-          msg.toLowerCase().includes('webassembly') ||
-          msg.toLowerCase().includes('memory') ||
-          error instanceof RangeError;
+  // Step 2 fires here — synchronously, before any await / pipeline() call.
+  // ORT's module initializer has had time to run by now.
+  _configureOrtBackends();
 
-        if (isOOM) {
-          // Signal the bus to activate the template fallback permanently.
-          emit('model_oom', {
-            message: 'Memoria insufficiente per il modello AI. Modalità semplificata attiva.',
-            model: MODEL_ID,
-          });
-        } else {
-          emit('model_error', {
-            message: error?.message || 'Unable to load AI model',
-            model: MODEL_ID,
-          });
-        }
-        throw error;
+  summarizerPromise = pipeline(TASK, MODEL_ID, {
+    ...PIPELINE_OPTIONS,
+    progress_callback: (event) => {
+      emit('progress', {
+        status  : event.status,
+        progress: Number.isFinite(event.progress) ? event.progress : null,
+        file    : event.file || event.name || '',
+        model   : MODEL_ID,
       });
-  }
+    },
+  })
+    .then((summarizer) => {
+      emit('model_ready', { model: MODEL_ID });
+      return summarizer;
+    })
+    .catch((error) => {
+      summarizerPromise = null; // allow retry on next request
+
+      const msg   = error?.message || '';
+      const isOOM =
+        msg.toLowerCase().includes('out of memory') ||
+        msg.toLowerCase().includes('webassembly')   ||
+        msg.toLowerCase().includes('memory')        ||
+        error instanceof RangeError;
+
+      if (isOOM) {
+        emit('model_oom', {
+          message: 'Memoria insufficiente per il modello AI. Modalità semplificata attiva.',
+          model  : MODEL_ID,
+        });
+      } else {
+        emit('model_error', {
+          message: error?.message || 'Unable to load AI model',
+          model  : MODEL_ID,
+        });
+      }
+      throw error;
+    });
 
   return summarizerPromise;
 }
+
+// ---------------------------------------------------------------------------
+// Message handler
+// ---------------------------------------------------------------------------
 
 function normalizeText(text) {
   return String(text || '')
     .replace(/\s+/g, ' ')
     .trim()
-    // mt5-small handles up to ~2048 tokens; ~2048 chars is a safe practical cap
-    .slice(0, 2048);
+    .slice(0, 2048); // mt5-small practical token cap
 }
 
 self.addEventListener('message', async (event) => {
@@ -164,17 +182,19 @@ self.addEventListener('message', async (event) => {
 
   try {
     const summarizer = await getSummarizer();
-    // Pass text through as-is — the caller (radar-manager.js) already prepends
-    // the Italian instruction prefix. For legacy POI popup calls that send
-    // plain English text, fall back to a generic 'summarize:' prefix.
-    const input = rawText.startsWith('Sei una guida') || rawText.startsWith('summarize:')
+
+    // Radar-manager.js already prepends an Italian persona instruction
+    // ("Sei una guida…", "Sei un cronista…", "Sei un cantastorie…", etc.).
+    // Legacy POI popup calls send plain text → add the generic prefix.
+    const input = /^Sei un/.test(rawText) || rawText.startsWith('summarize:')
       ? rawText
       : `summarize: ${rawText}`;
 
-    const output = await summarizer(input, SUMMARY_OPTIONS);
+    const output  = await summarizer(input, SUMMARY_OPTIONS);
     const summary = output?.[0]?.summary_text?.trim() || rawText;
 
     emit('result', { id, summary });
+
   } catch (error) {
     emit('error', {
       id,

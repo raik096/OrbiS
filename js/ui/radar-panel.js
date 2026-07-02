@@ -16,6 +16,15 @@
  *   error     — unexpected failure
  */
 
+/** Display labels for the dominant narrative genre (see radar-manager.js). */
+const GENRE_LABELS = {
+  war:       { icon: '⚔️', label: 'Cronaca di guerra' },
+  biography: { icon: '🖋️', label: 'Vite illustri' },
+  love:      { icon: '💞', label: 'Amori e dinastie' },
+  folklore:  { icon: '🌙', label: 'Miti e leggende' },
+  heritage:  { icon: '🏛️', label: 'Patrimonio storico' },
+};
+
 class RadarPanel {
   constructor() {
     this.element = null;
@@ -100,12 +109,14 @@ class RadarPanel {
    * @param {Object} opts
    * @param {string}  opts.summary  - AI-generated narrative
    * @param {Array}   opts.facts    - Raw Wikidata facts array
+   * @param {string}  [opts.genre]  - Dominant narrative genre of the area
    * @param {number}  opts.lat
    * @param {number}  opts.lng
    */
-  showResult({ summary, facts }) {
+  showResult({ summary, facts, genre }) {
     this._clearDismissTimer();
     const entityCount = facts.length;
+    const genreInfo = GENRE_LABELS[genre] || GENRE_LABELS.heritage;
 
     const chipsHTML = facts
       .slice(0, 6) // show max 6 chips to avoid overflow
@@ -118,6 +129,10 @@ class RadarPanel {
     const moreCount = facts.length > 6 ? facts.length - 6 : 0;
 
     this._setBody(`
+      <div class="radar-genre-badge" data-genre="${this._esc(genre || 'heritage')}">
+        <span class="radar-genre-icon">${genreInfo.icon}</span>
+        <span class="radar-genre-label">${genreInfo.label}</span>
+      </div>
       <div class="radar-result-narrative">
         <p>${this._esc(summary)}</p>
       </div>
