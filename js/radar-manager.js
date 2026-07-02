@@ -16,12 +16,18 @@
 import { fetchGhostsOfHistory } from './api/wikidata-radar.js';
 import aiWorkerBus from './ai-worker-bus.js';
 import Geolocation from './geolocation.js';
+import achievementManager from './achievement-manager.js';
+import profileManager from './profile-manager.js';
 
 /** Minimum distance (metres) the user must move to trigger a new scan. */
 const MOVE_THRESHOLD_M = 100;
 
-/** Radar search radius in kilometres (300 m as per user preference). */
-const RADAR_RADIUS_KM = 1;
+/**
+ * Default radar search radius in kilometres.
+ * Can be overridden at runtime via radarManager.setRadius(km) —
+ * used by the Developer Test Mode panel.
+ */
+const DEFAULT_RADAR_RADIUS_KM = 1;
 
 /** Minimum number of Wikidata results to bother calling the AI. */
 const MIN_FACTS_FOR_AI = 2;
@@ -33,10 +39,72 @@ const MIN_FACTS_FOR_AI = 2;
 const AI_INPUT_MAX_CHARS = 1900;
 
 /**
+ * Narrative personas by dominant genre (Pillar B).
+ *
+ * The system instruction sent to the local model changes voice depending on
+ * what kind of history dominates the scanned area. Each persona is one dense
+ * Italian sentence: long premises eat into the fact budget of a small model
+ * and dilute instruction-following.
+ */
+const GENRE_PERSONAS = {
+  war: [
+    'Sei un cronista epico di battaglie.',
+    'Scrivi un breve paragrafo drammatico in italiano (2-3 frasi) su strategie,',
+    'schieramenti e impatto geopolitico degli eventi bellici di questa zona.',
+  ],
+  biography: [
+    'Sei un biografo intimo e umano.',
+    'Scrivi un breve paragrafo in italiano (2-3 frasi), in stile cronaca personale,',
+    'sulle vite, le lotte interiori e l\'eredità lasciata su questo suolo.',
+  ],
+  love: [
+    'Sei un narratore romantico e lirico.',
+    'Scrivi un breve paragrafo in italiano (2-3 frasi) su amori storici,',
+    'alleanze dinastiche, tragedie e intrighi di corte di questa zona.',
+  ],
+  folklore: [
+    'Sei un cantastorie mistico e misterioso.',
+    'Scrivi un breve paragrafo evocativo in italiano (2-3 frasi) attingendo',
+    'alle tradizioni popolari e alle antiche leggende di questa zona.',
+  ],
+  heritage: [
+    'Sei una guida turistica italiana.',
+    'Scrivi un breve paragrafo storico in italiano (2-3 frasi) che riassuma',
+    'i seguenti luoghi ed eventi storici trovati in questa zona.',
+  ],
+};
+
+/**
+ * Determine the dominant narrative genre of a scanned area.
+ * 'heritage' is the generic bucket — a specific genre wins whenever at least
+ * two of its sites are present, otherwise the area reads as generic heritage.
+ *
+ * @param {Array<{genre?: string}>} facts
+ * @returns {string} key into GENRE_PERSONAS
+ */
+function dominantGenre(facts) {
+  const counts = {};
+  for (const f of facts) {
+    const g = f.genre || 'heritage';
+    if (g !== 'heritage') counts[g] = (counts[g] || 0) + 1;
+  }
+
+  let best = 'heritage';
+  let bestCount = 1; // require ≥ 2 specific-genre sites to switch persona
+  for (const [genre, count] of Object.entries(counts)) {
+    if (count > bestCount) {
+      best = genre;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+/**
  * Build the Italian-formatted prompt sent to the mt5-small worker.
  *
  * Structure:
- *   [System instruction in Italian]
+ *   [Genre persona instruction in Italian]
  *   Luogo: <name>, Anno: <year|sconosciuto>, Fatto: <description|nessuna descrizione>
  *   Luogo: ...
  *
@@ -47,16 +115,16 @@ const AI_INPUT_MAX_CHARS = 1900;
  *   inventing connective narrative from scratch.
  *
  * @param {Array<{name:string, description:string, year:string|null}>} facts
+ * @param {string} [genre='heritage'] - dominant genre key (see GENRE_PERSONAS)
  * @returns {string} Full prompt string ready for the AI worker
  */
-function buildAIInput(facts) {
+function buildAIInput(facts, genre = 'heritage') {
   // --- System instruction ---
-  // Prepended in Italian so mt5-small activates its Italian generation pathway.
-  // Keeping it short (one sentence) avoids eating into the fact budget.
+  // Persona chosen by dominant genre; prepended in Italian so mt5-small
+  // activates its Italian generation pathway. The anti-hallucination clause
+  // is shared by all personas.
   const SYSTEM = [
-    'Sei una guida turistica italiana.',
-    'Scrivi un breve paragrafo storico in italiano (2-3 frasi) che riassuma',
-    'i seguenti luoghi ed eventi storici trovati in questa zona.',
+    ...(GENRE_PERSONAS[genre] || GENRE_PERSONAS.heritage),
     'Usa solo le informazioni fornite. Non inventare dettagli.',
   ].join(' ');
 
@@ -95,6 +163,9 @@ class RadarManager {
   constructor({ mapView, radarPanel }) {
     this.mapView = mapView;
     this.radarPanel = radarPanel;
+
+    /** Active radar radius in kilometres. Mutable via setRadius(). */
+    this._radiusKm = DEFAULT_RADAR_RADIUS_KM;
 
     /** Last position that triggered a full scan. */
     this._lastScanPos = null;
@@ -152,6 +223,15 @@ class RadarManager {
   }
 
   /**
+   * Set the radar search radius.
+   * @param {number} km - Radius in kilometres (0.05 – 10)
+   */
+  setRadius(km) {
+    this._radiusKm = Math.min(10, Math.max(0.05, Number(km) || DEFAULT_RADAR_RADIUS_KM));
+    console.log(`[RadarManager] Radius updated to ${this._radiusKm} km`);
+  }
+
+  /**
    * Force an immediate scan at the current position (bypasses distance gate).
    * Useful for the manual "rescan" button.
    * @param {number} lat
@@ -175,7 +255,7 @@ class RadarManager {
     const { lat, lon } = pos;
 
     // Update the live radar ring on the map
-    this.mapView.showRadarRing(lat, lon, RADAR_RADIUS_KM * 1000);
+    this.mapView.showRadarRing(lat, lon, this._radiusKm * 1000);
 
     // Distance gate — only scan if user has moved enough
     if (this._lastScanPos) {
@@ -213,7 +293,7 @@ class RadarManager {
     // Show scanning state immediately
     this.radarPanel.showScanning();
 
-    console.log(`[RadarManager] Scanning ${lat.toFixed(4)}, ${lng.toFixed(4)} r=${RADAR_RADIUS_KM}km`);
+    console.log(`[RadarManager] Scanning ${lat.toFixed(4)}, ${lng.toFixed(4)} r=${this._radiusKm}km`);
 
     // Create a fresh AbortController for this scan cycle
     this._abortController = new AbortController();
@@ -221,7 +301,7 @@ class RadarManager {
 
     try {
       // --- Step 1: Wikidata SPARQL ---
-      const facts = await fetchGhostsOfHistory(lat, lng, RADAR_RADIUS_KM, signal);
+      const facts = await fetchGhostsOfHistory(lat, lng, this._radiusKm, signal);
 
       if (signal.aborted) return;
 
@@ -234,8 +314,10 @@ class RadarManager {
 
       console.log(`[RadarManager] Got ${facts.length} facts, dispatching to AI`);
 
-      // --- Step 2: AI summarization ---
-      const rawText = buildAIInput(facts);
+      // --- Step 2: AI summarization with genre-matched persona ---
+      const genre = dominantGenre(facts);
+      console.log(`[RadarManager] Dominant genre: ${genre}`);
+      const rawText = buildAIInput(facts, genre);
 
       await new Promise((resolve, reject) => {
         // Cancel previous AI request if any
@@ -258,7 +340,7 @@ class RadarManager {
           onResult: (summary) => {
             this._pendingAIId = null;
             if (signal.aborted) { resolve(); return; }
-            this._onAIResult(summary, facts, lat, lng);
+            this._onAIResult(summary, facts, genre, lat, lng);
             resolve();
           },
           onError: (err) => {
@@ -286,12 +368,25 @@ class RadarManager {
    * Called when the AI worker returns a summary.
    * @param {string} summary
    * @param {Array}  facts
+   * @param {string} genre - dominant narrative genre of the area
    * @param {number} lat
    * @param {number} lng
    */
-  _onAIResult(summary, facts, lat, lng) {
+  _onAIResult(summary, facts, genre, lat, lng) {
     console.log('[RadarManager] AI result received');
-    this.radarPanel.showResult({ summary, facts, lat, lng });
+    this.radarPanel.showResult({ summary, facts, genre, lat, lng });
+
+    // Gamification side-effects — fire-and-forget so a storage hiccup can
+    // never delay or break the narrative UI.
+    achievementManager.recordDiscoveries(facts).catch((err) => {
+      console.warn('[RadarManager] Achievement update failed:', err);
+    });
+
+    // Grid-key matches the ~1.1 km cache cell used by wikidata-radar.js.
+    const gridKey = `${lat.toFixed(2)}_${lng.toFixed(2)}`;
+    profileManager.addDiscoveredArea(gridKey).catch((err) => {
+      console.warn('[RadarManager] Area persistence failed:', err);
+    });
   }
 
   // =========================================================================

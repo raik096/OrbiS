@@ -12,6 +12,11 @@ import POIList from './ui/poi-list.js';
 import Icons from './icons.js';
 import RadarManager from './radar-manager.js';
 import RadarPanel from './ui/radar-panel.js';
+import DevTestPanel from './dev/dev-test-panel.js';
+import { clearRadarCache } from './api/wikidata-radar.js';
+import profileManager from './profile-manager.js';
+import achievementManager from './achievement-manager.js';
+import TrophyToast from './ui/trophy-toast.js';
 
 class OrbiSApp {
   constructor() {
@@ -29,6 +34,12 @@ class OrbiSApp {
       radarPanel: this.radarPanel,
     });
 
+    // Developer Test Mode panel (auto-hides in production / non-localhost)
+    this.devPanel = new DevTestPanel({ app: this });
+
+    // Gamification UI — banner shown when achievement-manager fires an unlock
+    this.trophyToast = new TrophyToast();
+
     this.currentPosition = null;
     this.searchRadius = 300; // Default radius in meters
     this.isLoading = false;
@@ -42,6 +53,15 @@ class OrbiSApp {
    * Boot the application.
    */
   async init() {
+    // Local-first identity + trophy state. Awaited so the anonymous profile
+    // exists before the first radar scan can record discoveries.
+    await profileManager.init();
+    await achievementManager.init();
+
+    // Trophy unlock notifications
+    this.trophyToast.init();
+    achievementManager.onUnlock((trophy) => this.trophyToast.show(trophy));
+
     // Initialize map (hidden behind splash)
     this.mapView.init('map');
 
@@ -66,6 +86,15 @@ class OrbiSApp {
       const poi = this.poiManager.pois.find((p) => p.id === poiId);
       if (poi) this._onPOISelected(poi);
     };
+
+    // Expose radar cache clear for dev panel (localhost only)
+    window.__orbis_clearRadarCache = clearRadarCache;
+
+    // Debug handles for the dev panel / manual console testing
+    window.__orbis_debug = { profileManager, achievementManager };
+
+    // Initialize Developer Test Mode panel (no-op on non-localhost)
+    this.devPanel.init();
 
     // Setup UI controls
     this._setupControls();
