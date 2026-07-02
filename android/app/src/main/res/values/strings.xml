@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">OrbiS</string>
+    <string name="title_activity_main">OrbiS</string>
+    <string name="package_name">com.orbis.app</string>
+    <string name="custom_url_scheme">com.orbis.app</string>
+</resources>

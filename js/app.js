@@ -10,6 +10,8 @@ import SplashScreen from './ui/splash-screen.js';
 import DetailPanel from './ui/detail-panel.js';
 import POIList from './ui/poi-list.js';
 import Icons from './icons.js';
+import RadarManager from './radar-manager.js';
+import RadarPanel from './ui/radar-panel.js';
 
 class OrbiSApp {
   constructor() {
@@ -20,9 +22,20 @@ class OrbiSApp {
     this.detailPanel = new DetailPanel();
     this.poiList = new POIList();
 
+    // Radar layer — additive, independent of POI system
+    this.radarPanel = new RadarPanel();
+    this.radarManager = new RadarManager({
+      mapView: this.mapView,
+      radarPanel: this.radarPanel,
+    });
+
     this.currentPosition = null;
     this.searchRadius = 300; // Default radius in meters
     this.isLoading = false;
+    this._radarActive = false;
+
+    // Give MapView access to POIManager for async popup summaries
+    this.mapView.setPoiManager(this.poiManager);
   }
 
   /**
@@ -31,6 +44,9 @@ class OrbiSApp {
   async init() {
     // Initialize map (hidden behind splash)
     this.mapView.init('map');
+
+    // Initialize radar panel DOM
+    this.radarPanel.init();
 
     // Initialize splash screen
     this.splash.init(() => this._onExplore());
@@ -74,23 +90,10 @@ class OrbiSApp {
   async _onExplore() {
     try {
       // Get user position
-      const pos = await this.geo.getCurrentPosition();
-      this.currentPosition = pos;
+      const pos = await this._getInitialPosition();
+      await this._enterMapWithPosition(pos);
 
-      // Hide splash
-      this.splash.hide();
-
-      // Show user on map
-      this.mapView.setUserPosition(pos.lat, pos.lon, pos.accuracy);
-      this.mapView.showRadiusCircle(pos.lat, pos.lon, this.searchRadius);
-
-      // Update radius display
-      this._updateRadiusDisplay();
-
-      // Load POIs
-      await this._loadPOIs(pos.lat, pos.lon);
-
-      // Start watching position
+      // Start watching position (feeds both POI system and Radar)
       this.geo.watchPosition(
         (newPos) => {
           this.currentPosition = newPos;
@@ -100,9 +103,63 @@ class OrbiSApp {
           console.warn('Watch position error:', error.message);
         }
       );
+
+      // Start passive historical radar
+      this._startRadar();
+
     } catch (error) {
+      if (this._canUseLocalBrowserFallback()) {
+        const fallbackPos = this._getLocalBrowserFallbackPosition();
+        console.warn('Using local browser fallback position:', error.message);
+        await this._enterMapWithPosition(fallbackPos);
+        // Start radar even in fallback mode
+        this._startRadar();
+        return;
+      }
+
       this.splash.showError(error.message);
     }
+  }
+
+  async _enterMapWithPosition(pos) {
+    this.currentPosition = pos;
+
+    this.splash.hide();
+    this.mapView.setUserPosition(pos.lat, pos.lon, pos.accuracy);
+    this.mapView.showRadiusCircle(pos.lat, pos.lon, this.searchRadius);
+    this._updateRadiusDisplay();
+
+    await this._loadPOIs(pos.lat, pos.lon);
+  }
+
+  _getInitialPosition() {
+    const positionPromise = this.geo.getCurrentPosition();
+    if (!this._canUseLocalBrowserFallback()) {
+      return positionPromise;
+    }
+
+    return Promise.race([
+      positionPromise,
+      new Promise((_, reject) => {
+        setTimeout(() => {
+          reject(new Error('Local browser geolocation fallback'));
+        }, 2500);
+      }),
+    ]);
+  }
+
+  _canUseLocalBrowserFallback() {
+    const host = window.location.hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  }
+
+  _getLocalBrowserFallbackPosition() {
+    return {
+      lat: 41.9028,
+      lon: 12.4964,
+      accuracy: 150,
+      timestamp: Date.now(),
+    };
   }
 
   /**
@@ -183,7 +240,7 @@ class OrbiSApp {
       });
     }
 
-    // Reload button
+    // Reload button (POI refresh)
     const reloadBtn = document.getElementById('btn-reload');
     if (reloadBtn) {
       reloadBtn.innerHTML = Icons.radar;
@@ -200,6 +257,65 @@ class OrbiSApp {
         }
       });
     }
+
+    // Radar toggle button
+    const radarToggleBtn = document.getElementById('btn-radar-toggle');
+    if (radarToggleBtn) {
+      this._updateRadarToggleBtn(radarToggleBtn);
+      radarToggleBtn.addEventListener('click', () => {
+        if (this._radarActive) {
+          this.radarManager.stop();
+          this._radarActive = false;
+        } else {
+          this._startRadar();
+        }
+        this._updateRadarToggleBtn(radarToggleBtn);
+      });
+    }
+
+    // Radar manual rescan button
+    const radarRescanBtn = document.getElementById('btn-radar-rescan');
+    if (radarRescanBtn) {
+      radarRescanBtn.addEventListener('click', () => {
+        if (this.currentPosition && this._radarActive) {
+          this.radarManager.forceScan(this.currentPosition.lat, this.currentPosition.lon);
+        }
+      });
+    }
+  }
+
+  /**
+   * Start / resume the radar and update internal state.
+   * @private
+   */
+  _startRadar() {
+    this.radarManager.start(this.geo);
+    this._radarActive = true;
+
+    // Trigger an immediate scan at current position if we already have a fix
+    if (this.currentPosition) {
+      this.radarManager.forceScan(this.currentPosition.lat, this.currentPosition.lon);
+    }
+
+    const btn = document.getElementById('btn-radar-toggle');
+    if (btn) this._updateRadarToggleBtn(btn);
+  }
+
+  /**
+   * Update radar toggle button appearance.
+   * @param {HTMLButtonElement} btn
+   */
+  _updateRadarToggleBtn(btn) {
+    btn.title = this._radarActive ? 'Pausa radar storico' : 'Avvia radar storico';
+    btn.setAttribute('aria-label', btn.title);
+    btn.classList.toggle('radar-btn-active', this._radarActive);
+    btn.innerHTML = `
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="20" height="20">
+        <circle cx="12" cy="12" r="2"/>
+        <path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 7.76a6 6 0 0 0 0 8.49"/>
+        <path d="M20.07 4.93a10 10 0 0 1 0 14.14M3.93 4.93a10 10 0 0 0 0 14.14"/>
+      </svg>
+    `;
   }
 
   _setupBottomSheet() {

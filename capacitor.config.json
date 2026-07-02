@@ -1,0 +1,23 @@
+{
+  "appId": "com.orbis.app",
+  "appName": "OrbiS",
+  "webDir": "dist",
+  "backgroundColor": "#0f0f1a",
+  "loggingBehavior": "debug",
+  "zoomEnabled": false,
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "path": "android",
+    "allowMixedContent": false,
+    "backgroundColor": "#0f0f1a",
+    "captureInput": true,
+    "webContentsDebuggingEnabled": true
+  },
+  "plugins": {
+    "Geolocation": {
+      "iosLocationWhenInUseUsageDescription": "OrbiS usa la tua posizione per trovare luoghi storici vicini a te."
+    }
+  }
+}

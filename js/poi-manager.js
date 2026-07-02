@@ -9,6 +9,7 @@ import OverpassAPI from './api/overpass.js';
 import WikidataAPI from './api/wikidata.js';
 import NominatimAPI from './api/nominatim.js';
 import Geolocation from './geolocation.js';
+import aiWorkerBus from './ai-worker-bus.js';
 
 /**
  * Category display names (Italian)
@@ -52,6 +53,10 @@ class POIManager {
     this.nominatimAPI = new NominatimAPI();
     this.pois = [];
     this.listeners = [];
+    // aiModelReady is now driven by the shared aiWorkerBus singleton.
+    // POIManager no longer owns its own Worker — this eliminates the
+    // duplicate mt5-small download that previously occurred.
+    this.aiModelReady = false;
   }
 
   /**
@@ -115,6 +120,215 @@ class POIManager {
     }
 
     return poi;
+  }
+
+  /**
+   * Generate an AI summary for a popup using the best available text source.
+   * Source fallback chain: Wikipedia intro -> Wikidata description -> OSM tags.
+   * @param {Object} poi
+   * @param {{ onProgress?: Function }} options
+   * @returns {Promise<{ snippet: string, sources: Array<{label, url, type}> }>}
+   */
+  async getAIPopupSummary(poi, options = {}) {
+    if (poi._aiPopupSummary) return poi._aiPopupSummary;
+
+    const raw = await this._getPopupRawText(poi);
+    const sources = this._buildPopupSources(poi);
+    const rawText = raw.text || this._categoryFallbackText(poi);
+
+    try {
+      const snippet = await this._summarizeWithWorker(rawText, options.onProgress);
+      const result = {
+        snippet: this._cleanSnippet(snippet || rawText),
+        sources,
+        sourceType: raw.type,
+      };
+      poi._aiPopupSummary = result;
+      return result;
+    } catch (error) {
+      console.warn('AI popup summary failed, using fallback text:', error);
+      const result = {
+        snippet: this._cleanSnippet(rawText),
+        sources,
+        sourceType: raw.type,
+      };
+      poi._aiPopupSummary = result;
+      return result;
+    }
+  }
+
+  /**
+   * Fetch a short historical snippet and source list for the map speech bubble popup.
+   * Uses cache so repeat opens are instant.
+   * @param {Object} poi
+   * @returns {Promise<{ snippet: string, sources: Array<{label, url, icon}> }>}
+   */
+  async getPopupSummary(poi) {
+    // Return cached result if already fetched
+    if (poi._popupSummary) return poi._popupSummary;
+
+    let snippet = '';
+    const sources = [];
+
+    // 1. Try Wikipedia short summary (highest quality)
+    if (poi.wikiTitle) {
+      try {
+        const text = await this.wikipedia.getShortSummary(poi.wikiTitle);
+        if (text) snippet = text;
+      } catch (e) {
+        // silent — fall through
+      }
+    }
+
+    // 2. Fallback: Wikidata description
+    if (!snippet && poi.description) {
+      snippet = poi.description;
+    }
+
+    // 3. Fallback: category-contextual phrase
+    if (!snippet) {
+      snippet = this._categoryFallbackText(poi);
+    }
+
+    // Build source list
+    if (poi.wikiUrl) {
+      sources.push({ label: 'Wikipedia', url: poi.wikiUrl, type: 'wikipedia' });
+    }
+    if (poi.wikidataId) {
+      sources.push({
+        label: 'Wikidata',
+        url: `https://www.wikidata.org/wiki/${poi.wikidataId}`,
+        type: 'wikidata',
+      });
+    }
+    if (poi.osmUrl) {
+      sources.push({ label: 'OpenStreetMap', url: poi.osmUrl, type: 'osm' });
+    }
+
+    const result = { snippet, sources };
+    poi._popupSummary = result; // cache on the POI object
+    return result;
+  }
+
+  isAIModelReady() {
+    return this.aiModelReady;
+  }
+
+  /**
+   * Generate a contextual fallback description based on POI category.
+   * @param {Object} poi
+   * @returns {string}
+   */
+  _categoryFallbackText(poi) {
+    const name = poi.name || 'Questo luogo';
+    const inception = poi.inception ? ` (${poi.inception})` : '';
+    const architect = poi.architect ? `, progettato da ${poi.architect}` : '';
+
+    const templates = {
+      church: `${name}${inception} è un luogo di culto di interesse storico e architettonico${architect}.`,
+      palace: `${name}${inception} è un palazzo storico che testimonia l'architettura del passato${architect}.`,
+      monument: `${name} è un monumento che commemora eventi o figure di rilevanza storica.`,
+      museum: `${name} è un museo dedicato alla conservazione e valorizzazione del patrimonio culturale.`,
+      square: `${name} è una piazza storica che ha fatto da cornice a eventi importanti nel corso dei secoli.`,
+      ruins: `${name} sono rovine storiche che testimoniano l'insediamento umano in quest'area nel passato.`,
+      tower: `${name}${inception} è una torre storica, un tempo parte del sistema difensivo o di avvistamento della zona.`,
+      fountain: `${name} è una fontana storica, punto di ritrovo e simbolo della vita urbana nei secoli passati.`,
+      bridge: `${name} è un ponte storico che ha svolto un ruolo chiave nelle comunicazioni e nel commercio della zona.`,
+      garden: `${name} è un giardino storico che offre uno spazio verde di pregio nel tessuto urbano.`,
+      default: `${name} è un luogo di interesse storico e culturale che vale la pena esplorare.`,
+    };
+
+    return templates[poi.category] || templates.default;
+  }
+
+  /**
+   * Summarize text using the shared AI worker bus.
+   * The bus resolves requests via the singleton mt5-small worker.
+   * On Android OOM it automatically uses the template fallback.
+   * @param {string} text
+   * @param {Function} [onProgress]
+   * @returns {Promise<string>}
+   */
+  _summarizeWithWorker(text, onProgress) {
+    return new Promise((resolve, reject) => {
+      aiWorkerBus.summarize(text, {
+        idPrefix: 'poi',
+        onProgress: (evt) => {
+          // Mirror model_ready into our local flag so map-view.js can query it
+          if (evt.type === 'model_ready') this.aiModelReady = true;
+          onProgress?.(evt);
+        },
+        onResult: resolve,
+        onError: reject,
+      });
+    });
+  }
+
+  async _getPopupRawText(poi) {
+    if (poi.wikiTitle) {
+      try {
+        const summary = await this.wikipedia.getArticleSummary(poi.wikiTitle);
+        if (summary?.extract) {
+          return { text: summary.extract, type: 'wikipedia' };
+        }
+      } catch (error) {
+        console.warn('Wikipedia intro unavailable for AI popup:', error);
+      }
+    }
+
+    if (poi.description) {
+      return { text: poi.description, type: 'wikidata' };
+    }
+
+    const osmText = this._osmTagFallbackText(poi);
+    if (osmText) {
+      return { text: osmText, type: 'osm' };
+    }
+
+    return { text: this._categoryFallbackText(poi), type: 'fallback' };
+  }
+
+  _osmTagFallbackText(poi) {
+    const tags = poi.osmTags || {};
+    const values = [
+      tags.description,
+      tags['description:it'],
+      tags.historic ? `historic=${tags.historic}` : '',
+      tags.tourism ? `tourism=${tags.tourism}` : '',
+      tags.amenity ? `amenity=${tags.amenity}` : '',
+      tags.building ? `building=${tags.building}` : '',
+    ].filter(Boolean);
+
+    if (values.length === 0) return '';
+
+    return `${poi.name}: ${values.join('. ')}`;
+  }
+
+  _buildPopupSources(poi) {
+    const sources = [];
+
+    if (poi.wikiUrl) {
+      sources.push({ label: 'Wikipedia', url: poi.wikiUrl, type: 'wikipedia' });
+    }
+    if (poi.wikidataId) {
+      sources.push({
+        label: 'Wikidata',
+        url: `https://www.wikidata.org/wiki/${poi.wikidataId}`,
+        type: 'wikidata',
+      });
+    }
+    if (poi.osmUrl) {
+      sources.push({ label: 'OpenStreetMap', url: poi.osmUrl, type: 'osm' });
+    }
+
+    return sources;
+  }
+
+  _cleanSnippet(text) {
+    return String(text || '')
+      .replace(/^summarize:\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 
   /**
@@ -241,6 +455,7 @@ class POIManager {
         wikidataId: osm.wikidata,
         osmUrl: osm.osmUrl,
         website: osm.website,
+        osmTags: osm.tags || {},
         fullExtract: null,
         htmlExtract: null,
         inception: null,
@@ -292,6 +507,7 @@ class POIManager {
           wikiUrl: wiki.url,
           wikidataId: null,
           website: null,
+          osmTags: {},
           fullExtract: null,
           htmlExtract: null,
           inception: null,
@@ -348,6 +564,7 @@ class POIManager {
             wikiUrl: wd.wikipediaUrl,
             wikidataId: wd.qid,
             website: null,
+            osmTags: {},
             fullExtract: null,
             htmlExtract: null,
             inception: wd.inception,
