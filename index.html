@@ -12,6 +12,15 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="OrbiS">
 
+  <!-- CSP NOTE:
+    Content-Security-Policy is enforced via vite.config.js server.headers for dev.
+    For Android/Capacitor production builds, add a proper CSP via the web server
+    or Capacitor's server config. A <meta> CSP here breaks Vite HMR (ws://).
+    Required origins: cartocdn.com, overpass-api.de, wikipedia.org,
+    wikidata.org, huggingface.co, fonts.googleapis.com, fonts.gstatic.com.
+    Required directives: worker-src blob:, wasm-unsafe-eval, connect-src ws: (dev).
+  -->
+
   <!-- Open Graph -->
   <meta property="og:title" content="OrbiS — La storia intorno a te">
   <meta property="og:description" content="Guida turistica geolocalizzata. Scopri la storia e i punti di interesse culturale intorno a te.">
@@ -98,14 +107,14 @@
         <circle cx="12" cy="12" r="6"/>
         <circle cx="12" cy="12" r="10"/>
       </svg>
-      <span>Raggio: <strong id="radius-value">100m</strong></span>
+      <span>Raggio: <strong id="radius-value">300m</strong></span>
       <input
         type="range"
         id="radius-slider"
         min="50"
-        max="150"
+        max="300"
         step="10"
-        value="100"
+        value="300"
         aria-label="Raggio di ricerca"
         style="width: 80px; accent-color: var(--color-accent); cursor: pointer;"
       >
@@ -115,6 +124,13 @@
     <div class="map-controls">
       <button class="map-btn" id="btn-list" aria-label="Mostra lista punti di interesse" title="Lista POI"></button>
       <button class="map-btn" id="btn-reload" aria-label="Ricarica punti di interesse" title="Ricarica"></button>
+      <button class="map-btn" id="btn-radar-toggle" aria-label="Avvia radar storico" title="Radar storico"></button>
+      <button class="map-btn map-btn--accent" id="btn-radar-rescan" aria-label="Scansione forzata" title="Scansione immediata">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18">
+          <polyline points="23 4 23 10 17 10"/>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+        </svg>
+      </button>
     </div>
 
     <!-- Locate button -->
@@ -138,6 +154,11 @@
     <div id="detail-panel" role="dialog" aria-label="Dettagli punto di interesse">
       <!-- Content rendered dynamically by detail-panel.js -->
     </div>
+
+    <!-- ============================================
+         RADAR PANEL (mounted dynamically by radar-panel.js)
+         ============================================ -->
+    <!-- #radar-panel is created and appended by RadarPanel.init() -->
 
   </div>
 

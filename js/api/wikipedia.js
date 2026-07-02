@@ -159,6 +159,54 @@ class WikipediaAPI {
     }
   }
 
+  /**
+   * Get a very short summary (2–3 sentences) for use in the map popup bubble.
+   * Lighter than getArticleSummary — only 3 sentences, plain text.
+   * @param {string} title
+   * @returns {Promise<string>} Short plain-text excerpt, or empty string
+   */
+  async getShortSummary(title) {
+    const cacheKey = `short_${this.lang}_${title}`;
+    if (this.cache.has(cacheKey)) {
+      return this.cache.get(cacheKey);
+    }
+
+    const params = new URLSearchParams({
+      action: 'query',
+      format: 'json',
+      titles: title,
+      prop: 'extracts',
+      exintro: '1',
+      explaintext: '1',
+      exsentences: 3,
+      origin: '*',
+    });
+
+    try {
+      const response = await fetch(`${this.baseUrl}?${params}`);
+      const data = await response.json();
+
+      if (!data.query?.pages) {
+        // Try English fallback
+        if (this.lang !== 'en') return this._fallbackShortSummary(title);
+        return '';
+      }
+
+      const page = Object.values(data.query.pages)[0];
+      if (!page || page.pageid === undefined || page.pageid < 0) {
+        if (this.lang !== 'en') return this._fallbackShortSummary(title);
+        return '';
+      }
+
+      const text = (page.extract || '').trim();
+      this.cache.set(cacheKey, text);
+      return text;
+    } catch (error) {
+      console.error('Wikipedia getShortSummary error:', error);
+      return '';
+    }
+  }
+
   // --- Private: Fallback to English Wikipedia ---
 
   async _fallbackSearch(lat, lon, radius) {
@@ -169,6 +217,11 @@ class WikipediaAPI {
   async _fallbackSummary(title) {
     const fallback = new WikipediaAPI('en');
     return fallback.getArticleSummary(title);
+  }
+
+  async _fallbackShortSummary(title) {
+    const fallback = new WikipediaAPI('en');
+    return fallback.getShortSummary(title);
   }
 }
 
