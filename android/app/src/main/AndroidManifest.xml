@@ -41,4 +41,23 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+
+    <!-- Background discovery: tracking while backgrounded / screen locked.
+         ACCESS_BACKGROUND_LOCATION requires the user to pick "Allow all the
+         time" — Android 11+ only offers it in Settings, which the app
+         deep-links to via BackgroundGeolocation.openSettings(). -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+
+    <!-- Foreground service keeping the WebView process alive during tracking
+         (started by @capacitor-community/background-geolocation).
+         FOREGROUND_SERVICE_LOCATION is mandatory on Android 14+ (API 34). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+
+    <!-- Discovery notifications on the lock screen — runtime permission on
+         Android 13+ (API 33), requested via LocalNotifications.requestPermissions(). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Haptics on discovery -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 </manifest>

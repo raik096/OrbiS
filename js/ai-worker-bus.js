@@ -5,66 +5,112 @@
  * import THIS module — never instantiate Workers themselves — so the mt5-small
  * model is downloaded and compiled once, shared across both call sites.
  *
- * Android WebView resilience:
- *   If the WASM runtime emits 'model_oom' (OOM on low-end devices), the bus
- *   permanently enters FALLBACK MODE. In this mode all summarize() calls are
- *   resolved synchronously with a template-based Italian summary built from
- *   the raw text, rather than AI-generated prose. The user sees content —
- *   never a blank card or a crash.
+ * Failure contract (the load-bearing part):
+ *   A summarize() request NEVER surfaces a worker failure to the caller.
+ *   On ANY fatal worker condition —
+ *     - uncaught worker crash (module-eval / backend-registration failures
+ *       arrive as the Worker 'error' event, e.g. the ONNX UMD interop bug),
+ *     - 'model_error' (model download/compile failed),
+ *     - 'model_oom'   (WebAssembly out-of-memory on low-end devices),
+ *     - per-request 'error' from the worker,
+ *   the request resolves with a TEMPLATE summary built from the request's own
+ *   input text, and the bus enters permanent fallback mode for the session:
+ *   future calls skip the worker entirely. The user always sees content —
+ *   never a stack trace, never a blank card. onError is reserved for
+ *   programming errors on the caller's side (nothing to summarize, etc.).
  *
  * Capacitor / Vite path compatibility:
  *   `new URL('./workers/ai-worker.js', import.meta.url)` is the only Worker
  *   instantiation pattern that Vite correctly resolves to a bundled URL in
- *   both the dev server AND the Capacitor production build
- *   (capacitor://localhost/assets/ai-worker-<hash>.js).
+ *   both the dev server AND the Capacitor production build.
  *   DO NOT use string literals like new Worker('/js/workers/ai-worker.js')
  *   — those will 404 inside the native WebView.
  */
 
 let _worker = null;
 
-/** Map of pending request id → { onResult, onError, onProgress } */
+/** Map of pending request id → { onResult, onError, onProgress, _text } */
 const _pending = new Map();
 
 /** Monotonically increasing request counter */
 let _seq = 0;
 
 /**
- * OOM fallback flag.
- * Once set to true (on 'model_oom' event), all future summarize() calls
- * bypass the worker and return a template summary immediately.
+ * Permanent fallback flag — see "Failure contract" above.
+ * Once true, all summarize() calls resolve synchronously with a template
+ * summary and the worker is never touched again this session.
  */
-let _oomFallbackActive = false;
+let _fallbackActive = false;
 
 // ---------------------------------------------------------------------------
-// Template fallback (activated on WebAssembly OOM)
+// Template fallback
 // ---------------------------------------------------------------------------
 
 /**
- * Extract a human-readable area name from the structured Italian prompt.
- * The prompt format is:
- *   "Sei una guida turistica italiana...\n\nLuogo: X, Anno: Y, Fatto: Z\n..."
+ * Build a template summary from the ORIGINAL request text.
  *
- * We pull the first "Luogo:" value as the anchor for the fallback sentence.
+ * Radar prompts are structured ("… Luogo: X, Anno: Y, Fatto: Z …"), so the
+ * discovered places can be listed by name — the panel still shows what was
+ * found. POI prompts are plain prose: return the prose itself, cleaned of
+ * instruction prefixes, which is exactly the text the popup would show anyway.
  *
- * @param {string} text - Raw prompt text
+ * @param {string} text - Raw prompt text of the request
  * @returns {string} Fallback summary in Italian
  */
 function _templateFallback(text) {
-  // Try to extract first Luogo: value for a more specific message
-  const luogoMatch = text.match(/Luogo:\s*([^,\n]+)/);
-  const primoluogo = luogoMatch ? luogoMatch[1].trim() : null;
+  const raw = String(text || '');
 
-  // Try to count how many Luogo: entries we have
-  const count = (text.match(/Luogo:/g) || []).length;
+  // Radar-structured prompt → enumerate the discovered places.
+  const luoghi = [...raw.matchAll(/Luogo:\s*([^,\n]+)/g)].map((m) => m[1].trim());
+  if (luoghi.length > 1) {
+    const listed = luoghi.slice(0, 3).join(', ');
+    const more = luoghi.length > 3 ? ` e altri ${luoghi.length - 3} luoghi` : '';
+    return `Quest'area custodisce ${luoghi.length} luoghi storici: ${listed}${more}. Tocca i dettagli per scoprire la storia di ognuno.`;
+  }
+  if (luoghi.length === 1) {
+    return `Quest'area include ${luoghi[0]}, un luogo di interesse storico e culturale. Esplora i dettagli per saperne di più.`;
+  }
 
-  if (primoluogo && count > 1) {
-    return `Quest'area custodisce ${count} luoghi di interesse storico, tra cui ${primoluogo}. Esplora i dettagli per scoprire la ricca storia di questa zona.`;
+  // Plain-prose prompt (POI popup) → the cleaned prose is the best fallback.
+  const cleaned = raw
+    .replace(/^summarize:\s*/i, '')
+    .replace(/^Sei un[^.]*\.\s*/g, '')
+    .trim();
+  if (cleaned) {
+    return cleaned.length > 300
+      ? cleaned.slice(0, cleaned.lastIndexOf(' ', 300)) + '…'
+      : cleaned;
   }
-  if (primoluogo) {
-    return `Quest'area include ${primoluogo}, un luogo di interesse storico e culturale. Esplora i dettagli per saperne di più.`;
+
+  return "Quest'area presenta luoghi di interesse storico. Esplora i dettagli di ogni luogo individualmente.";
+}
+
+/**
+ * Enter permanent fallback mode and resolve every pending request with a
+ * template summary built from its own stored input text.
+ * @param {string} reason - logged once for diagnosis
+ */
+function _activateFallback(reason) {
+  if (!_fallbackActive) {
+    console.warn(`[AIWorkerBus] AI unavailable (${reason}). Template fallback active for this session.`);
+    _fallbackActive = true;
   }
-  return 'Quest\'area presenta luoghi di interesse storico. L\'AI non è disponibile su questo dispositivo, ma puoi esplorare i dettagli di ogni luogo individualmente.';
+
+  for (const [pendingId, handlers] of _pending) {
+    _pending.delete(pendingId);
+    try {
+      handlers.onResult(_templateFallback(handlers._text));
+    } catch (err) {
+      console.error('[AIWorkerBus] Fallback handler failed:', err);
+    }
+  }
+
+  // The worker is unusable — release it. No retry loop: repeated re-inits of
+  // a broken runtime just burn battery.
+  if (_worker) {
+    try { _worker.terminate(); } catch (_) { /* already dead */ }
+    _worker = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -75,8 +121,6 @@ function _getWorker() {
   if (_worker) return _worker;
 
   // Vite bundled worker — ES module format (see vite.config.js worker.format:'es').
-  // This URL is correctly rewritten by Vite for both dev (http://localhost) and
-  // Capacitor production builds (capacitor://localhost/assets/ai-worker-*.js).
   _worker = new Worker(new URL('./workers/ai-worker.js', import.meta.url), {
     type: 'module',
   });
@@ -85,31 +129,22 @@ function _getWorker() {
     const { type, id, summary, message, status, progress, file, model } =
       event.data || {};
 
-    // ---------- Progress / model lifecycle ----------
-    if (type === 'progress' || type === 'model_ready' || type === 'model_error') {
+    // ---------- Progress / lifecycle broadcast ----------
+    if (type === 'progress' || type === 'model_ready') {
       for (const handlers of _pending.values()) {
         handlers.onProgress?.({ type, status, progress, file, model, message });
       }
       return;
     }
 
-    // ---------- Android OOM — activate template fallback permanently ----------
-    if (type === 'model_oom') {
-      console.warn('[AIWorkerBus] WebAssembly OOM detected. Activating template fallback for all pending and future requests.');
-      _oomFallbackActive = true;
-
-      // Resolve all currently pending requests with template summaries
-      for (const [pendingId, handlers] of _pending) {
-        // We don't have the original text here, so use the generic fallback
-        const fallbackSummary = 'Quest\'area presenta luoghi di interesse storico. Esplora i dettagli per saperne di più.';
-        handlers.onResult(fallbackSummary);
-        _pending.delete(pendingId);
-      }
-
-      // Notify progress listeners so the UI can show a warning if desired
+    // ---------- Fatal model conditions → permanent template fallback ----------
+    if (type === 'model_error' || type === 'model_oom') {
+      // Let listeners know (e.g. to show an "AI semplificata" notice) BEFORE
+      // resolving them with templates.
       for (const handlers of _pending.values()) {
-        handlers.onProgress?.({ type: 'model_oom', message });
+        handlers.onProgress?.({ type, message });
       }
+      _activateFallback(type === 'model_oom' ? 'WebAssembly OOM' : `model load failed: ${message}`);
       return;
     }
 
@@ -122,19 +157,21 @@ function _getWorker() {
     if (type === 'result') {
       handlers.onResult(summary);
     } else if (type === 'error') {
-      handlers.onError(new Error(message || 'AI worker error'));
+      // A worker-side failure for this request: honour the failure contract —
+      // template, not error. (Model-level causes will also have flipped the
+      // fallback flag via model_error/model_oom above.)
+      console.warn('[AIWorkerBus] Worker request failed, using template:', message);
+      handlers.onResult(_templateFallback(handlers._text));
     }
   });
 
+  // Uncaught exceptions in the worker — INCLUDING module-evaluation failures
+  // like the onnxruntime backend-registration crash — land here, not in any
+  // try/catch inside the worker. This is the path the raw TypeError used to
+  // leak through; now it degrades to templates like every other failure.
   _worker.addEventListener('error', (err) => {
-    console.error('[AIWorkerBus] Worker crashed:', err.message);
-    // Broadcast fatal crash to all pending callers.
-    for (const [pendingId, handlers] of _pending) {
-      handlers.onError(new Error('AI worker crashed: ' + (err.message || 'unknown')));
-      _pending.delete(pendingId);
-    }
-    // Allow recreation on next call.
-    _worker = null;
+    err.preventDefault?.(); // suppress the default console spam where supported
+    _activateFallback(`worker crashed: ${err.message || 'unknown'}`);
   });
 
   return _worker;
@@ -148,13 +185,13 @@ const aiWorkerBus = {
   /**
    * Send a summarize request to the worker.
    *
-   * If the WebAssembly OOM fallback is active, the request is resolved
-   * synchronously with a template summary — no worker communication needed.
+   * Resolution is guaranteed: AI prose on success, template summary on any
+   * worker failure (see the failure contract in the module header).
    *
    * @param {string} text - Raw text to summarize
    * @param {Object} handlers
    * @param {(summary: string) => void} handlers.onResult
-   * @param {(err: Error) => void}      handlers.onError
+   * @param {(err: Error) => void}      handlers.onError - caller-side errors only
    * @param {(evt: Object) => void}     [handlers.onProgress]
    * @param {string}                    [handlers.idPrefix]  - Namespacing prefix
    * @returns {string} request id (pass to cancel())
@@ -162,11 +199,10 @@ const aiWorkerBus = {
   summarize(text, { onResult, onError, onProgress, idPrefix = 'req' } = {}) {
     const id = `${idPrefix}-${++_seq}`;
 
-    // Fast-path: OOM fallback mode — resolve immediately, skip worker
-    if (_oomFallbackActive) {
-      const fallback = _templateFallback(text || '');
-      // Use queueMicrotask so callers always get an async response
-      queueMicrotask(() => (onResult || (() => {}))(fallback));
+    // Fast-path: fallback mode — resolve immediately, skip worker.
+    // queueMicrotask so callers always get an async response.
+    if (_fallbackActive) {
+      queueMicrotask(() => (onResult || (() => {}))(_templateFallback(text || '')));
       return id;
     }
 
@@ -174,7 +210,7 @@ const aiWorkerBus = {
       onResult: onResult || (() => {}),
       onError: onError || console.error,
       onProgress,
-      // Store text so OOM broadcast can generate per-request fallbacks in future
+      // Original text, kept so any fallback can build a per-request template.
       _text: text,
     });
 
@@ -190,19 +226,22 @@ const aiWorkerBus = {
     _pending.delete(id);
   },
 
-  /**
-   * Returns true if the worker has been instantiated at least once.
-   */
+  /** Returns true if the worker has been instantiated at least once. */
   isActive() {
     return _worker !== null;
   },
 
   /**
-   * Returns true if the WebAssembly OOM fallback is currently active.
-   * Useful for showing a UI notice like "AI simplified mode".
+   * Returns true when the permanent template fallback is active (any fatal
+   * worker condition, not just OOM). Useful for an "AI semplificata" notice.
    */
+  isFallbackActive() {
+    return _fallbackActive;
+  },
+
+  /** @deprecated legacy name — use isFallbackActive() */
   isOOMFallbackActive() {
-    return _oomFallbackActive;
+    return _fallbackActive;
   },
 };
 

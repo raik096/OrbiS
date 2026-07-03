@@ -18,6 +18,7 @@ import aiWorkerBus from './ai-worker-bus.js';
 import Geolocation from './geolocation.js';
 import achievementManager from './achievement-manager.js';
 import profileManager from './profile-manager.js';
+import notificationManager from './notification-manager.js';
 
 /** Minimum distance (metres) the user must move to trigger a new scan. */
 const MOVE_THRESHOLD_M = 100;
@@ -98,6 +99,35 @@ function dominantGenre(facts) {
     }
   }
   return best;
+}
+
+/** Genre-toned openers for the template narrative (AI-less fallback). */
+const GENRE_TEMPLATE_INTROS = {
+  war:       'Su questo suolo risuonò il fragore delle armi',
+  biography: 'Queste strade custodiscono vite illustri',
+  love:      'Questi luoghi hanno visto intrecciarsi amori e destini',
+  folklore:  'Qui la storia sfuma nella leggenda',
+  heritage:  'Quest\'area custodisce un ricco patrimonio storico',
+};
+
+/**
+ * Deterministic Italian narrative built directly from the facts — used
+ * whenever the AI worker fails for any reason. Unlike the bus-level template
+ * (which re-parses the prompt string), this has the structured facts in hand,
+ * so it can name places with years and keep the genre's tone.
+ *
+ * @param {Array<{name:string, year:string|null}>} facts
+ * @param {string} genre
+ * @returns {string}
+ */
+function templateNarrative(facts, genre) {
+  const intro = GENRE_TEMPLATE_INTROS[genre] || GENRE_TEMPLATE_INTROS.heritage;
+  const named = facts
+    .slice(0, 3)
+    .map((f) => (f.year ? `${f.name} (${f.year})` : f.name))
+    .join(', ');
+  const more = facts.length > 3 ? ` e altri ${facts.length - 3} luoghi` : '';
+  return `${intro}: ${named}${more}. Tocca un luogo per scoprirne la storia.`;
 }
 
 /**
@@ -184,6 +214,9 @@ class RadarManager {
 
     /** Whether we are currently mid-scan (debounce flag). */
     this._scanning = false;
+
+    /** Discovery made while backgrounded, awaiting foreground narration. */
+    this._pendingReveal = null;
   }
 
   // =========================================================================
@@ -239,6 +272,22 @@ class RadarManager {
    */
   forceScan(lat, lng) {
     this._runScan(lat, lng);
+  }
+
+  /**
+   * Re-run the scan pipeline for a discovery made while backgrounded
+   * (or for the coordinates carried by a tapped notification). The Wikidata
+   * layer answers from cache, so this is effectively "run the AI narration
+   * that was skipped and slide the panel up".
+   *
+   * @param {{lat:number, lng:number}} [target] - from a notification tap;
+   *        falls back to the internally parked pending reveal.
+   */
+  resumePendingReveal(target = null) {
+    const reveal = target || this._pendingReveal;
+    if (!reveal) return;
+    this._pendingReveal = null;
+    this._runScan(reveal.lat, reveal.lng);
   }
 
   // =========================================================================
@@ -312,11 +361,41 @@ class RadarManager {
         return;
       }
 
-      console.log(`[RadarManager] Got ${facts.length} facts, dispatching to AI`);
+      console.log(`[RadarManager] Got ${facts.length} facts — discovery confirmed`);
 
-      // --- Step 2: AI summarization with genre-matched persona ---
       const genre = dominantGenre(facts);
-      console.log(`[RadarManager] Dominant genre: ${genre}`);
+      const gridKey = `${lat.toFixed(2)}_${lng.toFixed(2)}`;
+
+      // --- Step 2: gamification + haptic/notification ---
+      // The discovery is CONFIRMED here (facts in hand), before the AI runs:
+      // trophies and the pocket buzz must not depend on narration succeeding,
+      // and the background path never reaches the AI at all.
+      achievementManager.recordDiscoveries(facts).catch((err) => {
+        console.warn('[RadarManager] Achievement update failed:', err);
+      });
+      profileManager.addDiscoveredArea(gridKey).catch((err) => {
+        console.warn('[RadarManager] Area persistence failed:', err);
+      });
+      notificationManager.notifyDiscovery({
+        areaName: facts[0].name, // proximity-sorted → nearest site headlines
+        genre,
+        count: facts.length,
+        lat, lng, gridKey,
+      }).catch(() => {});
+
+      // --- Step 3: background short-circuit ---
+      // With the screen locked the WebView is throttled: running mt5-small
+      // there wastes battery for a card nobody sees. Park the reveal; app.js
+      // calls resumePendingReveal() on the next foreground/notification tap,
+      // which re-enters this pipeline and hits the query cache.
+      if (document.visibilityState !== 'visible') {
+        console.log('[RadarManager] App backgrounded — narration deferred');
+        this._pendingReveal = { lat, lng };
+        this._scanning = false;
+        return;
+      }
+
+      // --- Step 4: AI narration with genre-matched persona ---
       const rawText = buildAIInput(facts, genre);
 
       await new Promise((resolve, reject) => {
@@ -345,7 +424,14 @@ class RadarManager {
           },
           onError: (err) => {
             this._pendingAIId = null;
-            reject(err);
+            if (signal.aborted) { resolve(); return; }
+            // AI failures NEVER reach the panel as errors: the facts are in
+            // hand, so narrate them with the deterministic template instead.
+            // (The bus already degrades worker failures to templates itself;
+            // this guards the panel even against caller-side error paths.)
+            console.warn('[RadarManager] AI failed — rendering template narrative:', err?.message);
+            this._onAIResult(templateNarrative(facts, genre), facts, genre, lat, lng);
+            resolve();
           },
         });
       });
@@ -375,18 +461,6 @@ class RadarManager {
   _onAIResult(summary, facts, genre, lat, lng) {
     console.log('[RadarManager] AI result received');
     this.radarPanel.showResult({ summary, facts, genre, lat, lng });
-
-    // Gamification side-effects — fire-and-forget so a storage hiccup can
-    // never delay or break the narrative UI.
-    achievementManager.recordDiscoveries(facts).catch((err) => {
-      console.warn('[RadarManager] Achievement update failed:', err);
-    });
-
-    // Grid-key matches the ~1.1 km cache cell used by wikidata-radar.js.
-    const gridKey = `${lat.toFixed(2)}_${lng.toFixed(2)}`;
-    profileManager.addDiscoveredArea(gridKey).catch((err) => {
-      console.warn('[RadarManager] Area persistence failed:', err);
-    });
   }
 
   // =========================================================================

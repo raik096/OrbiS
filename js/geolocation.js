@@ -1,62 +1,80 @@
 /**
- * OrbiS — Geolocation Module
+ * OrbiS — Geolocation Engine (background-capable)
  *
- * Platform-aware geolocation that works in both environments:
- *   - Native Android/iOS (Capacitor WebView):  uses @capacitor/geolocation
- *   - Browser / Vite dev server / PWA:          uses navigator.geolocation
+ * Platform-aware position engine with TRUE background tracking:
+ *   - Native Android/iOS: @capacitor-community/background-geolocation.
+ *     The watcher survives the app being backgrounded and the screen being
+ *     locked (Android: a foreground service with a persistent notification;
+ *     iOS: the `location` UIBackgroundMode).
+ *   - Browser / Vite dev / PWA: navigator.geolocation (foreground-only —
+ *     the web platform has no background tracking primitive).
  *
- * The public API is identical in both modes — app.js needs zero changes.
+ * The public API is unchanged from the previous @capacitor/geolocation
+ * implementation — getCurrentPosition / watchPosition / stopWatching /
+ * onPositionUpdate — so app.js and radar-manager.js need zero changes.
+ * The battery-saving distance gate stays where it was, in radar-manager.js,
+ * layered on top of this engine: the native watcher's own distanceFilter is
+ * set LOWER (50 m) than the scan gate (100 m) so the gate — not the OS —
+ * remains the single source of truth for when a scan fires.
  */
 
-// ---------------------------------------------------------------------------
-// Platform detection
-// We only use the Capacitor plugin when the Capacitor bridge is actually
-// available (i.e., running inside a real native WebView).
-// In a regular browser window.Capacitor is undefined or isNativePlatform()
-// returns false, so we fall through to navigator.geolocation.
-// ---------------------------------------------------------------------------
+import { registerPlugin } from '@capacitor/core';
+import { haversineDistance, formatDistance } from './geo-math.js';
+
+// The community plugin ships no TS wrapper import for web — it is registered
+// by name against the native bridge. On web this proxy exists but its methods
+// reject, which is why every call site is gated on isNativePlatform().
+const BackgroundGeolocation = registerPlugin('BackgroundGeolocation');
+
 function isNativePlatform() {
   return !!(window.Capacitor?.isNativePlatform?.());
 }
 
-// Lazy-load Capacitor plugin only on native to avoid bridge errors in browser.
-async function getCapacitorGeo() {
-  const { Geolocation } = await import('@capacitor/geolocation');
-  return Geolocation;
-}
+/**
+ * Foreground-service notification shown by Android while tracking in
+ * background. Required by the plugin — without it the watcher silently
+ * degrades to foreground-only.
+ */
+const BACKGROUND_NOTIFICATION = {
+  backgroundTitle: 'OrbiS — radar storico attivo',
+  backgroundMessage: 'La storia intorno a te viene scansionata mentre cammini.',
+};
 
 class Geolocation {
   constructor() {
-    this.watchId = null;    // Capacitor CallbackID (string) or Web watchId (number)
+    this.watchId = null;         // plugin watcher id (string) or web watchId (number)
     this.currentPosition = null;
     this.listeners = [];
   }
 
-  /**
-   * Always true — we handle all platform errors gracefully.
-   */
+  /** Always true — platform errors are handled gracefully downstream. */
   isSupported() {
     return true;
   }
 
   /**
    * Request permissions then get a one-shot position fix.
+   *
+   * Native: the background plugin has no getCurrentPosition — we open a
+   * temporary watcher and resolve on the first non-stale fix. This also
+   * triggers the OS permission dialog on first launch.
+   *
    * @returns {Promise<{lat, lon, accuracy, timestamp}>}
    */
   async getCurrentPosition() {
     if (isNativePlatform()) {
-      return this._getNativePosition();
+      return this._getNativePositionOnce();
     }
     return this._getBrowserPosition();
   }
 
   /**
-   * Start watching position changes.
+   * Start watching position changes (background-persistent on native).
    * @param {Function} callback - Called with {lat, lon, accuracy} on each update
    * @param {Function} onError  - Called on error
    */
   async watchPosition(callback, onError) {
-    this.stopWatching();
+    await this.stopWatching();
 
     if (isNativePlatform()) {
       await this._watchNative(callback, onError);
@@ -65,25 +83,19 @@ class Geolocation {
     }
   }
 
-  /**
-   * Stop watching position.
-   */
-  stopWatching() {
+  /** Stop watching position (removes the native foreground service too). */
+  async stopWatching() {
     if (this.watchId === null) return;
+    const id = this.watchId;
+    this.watchId = null;
 
     if (isNativePlatform()) {
-      // Capacitor clearWatch is async but we don't need to await it.
-      getCapacitorGeo().then((CapGeo) => {
-        CapGeo.clearWatch({ id: this.watchId }).catch(() => {});
-      });
-    } else {
-      // Standard Web API
-      if (navigator.geolocation) {
-        navigator.geolocation.clearWatch(this.watchId);
-      }
+      try {
+        await BackgroundGeolocation.removeWatcher({ id });
+      } catch (_) { /* watcher already gone */ }
+    } else if (navigator.geolocation && typeof id === 'number') {
+      navigator.geolocation.clearWatch(id);
     }
-
-    this.watchId = null;
   }
 
   /**
@@ -99,25 +111,15 @@ class Geolocation {
   }
 
   // ==========================================
-  // Static Utilities
+  // Static Utilities (delegated to geo-math.js pure functions)
   // ==========================================
 
   /**
-   * Calculate distance between two points (Haversine formula).
-   * @returns {number} Distance in meters
+   * Haversine distance between two points.
+   * @returns {number} metres
    */
   static calculateDistance(lat1, lon1, lat2, lon2) {
-    const R = 6371000;
-    const dLat = ((lat2 - lat1) * Math.PI) / 180;
-    const dLon = ((lon2 - lon1) * Math.PI) / 180;
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos((lat1 * Math.PI) / 180) *
-        Math.cos((lat2 * Math.PI) / 180) *
-        Math.sin(dLon / 2) *
-        Math.sin(dLon / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return R * c;
+    return haversineDistance(lat1, lon1, lat2, lon2);
   }
 
   /**
@@ -126,59 +128,86 @@ class Geolocation {
    * @returns {string}
    */
   static formatDistance(meters) {
-    if (meters < 1000) {
-      return `${Math.round(meters)} m`;
-    }
-    return `${(meters / 1000).toFixed(1)} km`;
+    return formatDistance(meters);
   }
 
   // ==========================================
-  // Private — Native (Capacitor)
+  // Private — Native (@capacitor-community/background-geolocation)
   // ==========================================
 
-  async _getNativePosition() {
-    const CapGeo = await getCapacitorGeo();
+  /**
+   * One-shot fix via a throwaway watcher: resolves on the first fresh
+   * location, then tears the watcher down. 20 s upper bound so the splash
+   * screen can fall back instead of hanging on a cold GPS start.
+   */
+  _getNativePositionOnce() {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let tempId = null;
 
-    // Request permissions (no-op if already granted)
-    try {
-      await CapGeo.requestPermissions({ permissions: ['location'] });
-    } catch (_) {
-      // Already granted or not applicable — continue
-    }
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (tempId) BackgroundGeolocation.removeWatcher({ id: tempId }).catch(() => {});
+        fn(value);
+      };
 
-    try {
-      const position = await CapGeo.getCurrentPosition({
-        enableHighAccuracy: true,
-        timeout: 15000,
-        maximumAge: 30000,
-      });
+      const timer = setTimeout(
+        () => finish(reject, this._handleError({ code: 3, message: 'timeout' })),
+        20000
+      );
 
-      const pos = this._normalizeNativePosition(position);
-      this.currentPosition = pos;
-      return pos;
-    } catch (error) {
-      throw this._handleError(error);
-    }
+      BackgroundGeolocation.addWatcher(
+        {
+          ...BACKGROUND_NOTIFICATION,
+          requestPermissions: true,
+          // stale:true delivers the last known fix immediately — good enough
+          // to enter the map fast; the live watcher refines it seconds later.
+          stale: true,
+        },
+        (location, error) => {
+          if (error) { finish(reject, this._handleError(error)); return; }
+          if (!location) return;
+          const pos = this._normalizeNativeLocation(location);
+          this.currentPosition = pos;
+          finish(resolve, pos);
+        }
+      ).then((id) => {
+        tempId = id;
+        if (settled) BackgroundGeolocation.removeWatcher({ id }).catch(() => {});
+      }).catch((err) => finish(reject, this._handleError(err)));
+    });
   }
 
   async _watchNative(callback, onError) {
-    const CapGeo = await getCapacitorGeo();
-
     try {
-      this.watchId = await CapGeo.watchPosition(
+      this.watchId = await BackgroundGeolocation.addWatcher(
         {
-          enableHighAccuracy: true,
-          timeout: 15000,
-          maximumAge: 5000,
+          ...BACKGROUND_NOTIFICATION,
+          requestPermissions: true,
+          stale: false,
+          // OS-level filter BELOW the 100 m scan gate in radar-manager.js:
+          // keeps the wake-up rate low (battery) without ever starving the
+          // gate of the update that would cross its threshold.
+          distanceFilter: 50,
         },
-        (position, err) => {
-          if (err) {
-            onError?.(this._handleError(err));
+        (location, error) => {
+          if (error) {
+            // NOT_AUTHORIZED = user denied "Allow all the time" — surface it
+            // so the UI can deep-link to settings via openSettings().
+            if (error.code === 'NOT_AUTHORIZED') {
+              onError?.(new Error(
+                'Per il radar in background serve il permesso "Consenti sempre" nelle impostazioni di localizzazione.'
+              ));
+              return;
+            }
+            onError?.(this._handleError(error));
             return;
           }
-          if (!position) return;
+          if (!location) return;
 
-          const pos = this._normalizeNativePosition(position);
+          const pos = this._normalizeNativeLocation(location);
           this.currentPosition = pos;
           callback(pos);
           this._notifyListeners(pos);
@@ -189,12 +218,23 @@ class Geolocation {
     }
   }
 
-  _normalizeNativePosition(position) {
+  /** Open the OS location-settings screen (for the NOT_AUTHORIZED flow). */
+  async openLocationSettings() {
+    if (!isNativePlatform()) return;
+    try { await BackgroundGeolocation.openSettings(); } catch (_) { /* best effort */ }
+  }
+
+  /**
+   * The background plugin returns a flat location object
+   * ({ latitude, longitude, accuracy, time, ... }), unlike the old
+   * plugin's { coords, timestamp } shape.
+   */
+  _normalizeNativeLocation(location) {
     return {
-      lat: position.coords.latitude,
-      lon: position.coords.longitude,
-      accuracy: position.coords.accuracy,
-      timestamp: position.timestamp,
+      lat: location.latitude,
+      lon: location.longitude,
+      accuracy: location.accuracy,
+      timestamp: location.time ?? Date.now(),
     };
   }
 
@@ -268,7 +308,7 @@ class Geolocation {
     const msg = error?.message || '';
     const code = error?.code;
 
-    if (code === 1 || msg.includes('denied') || msg.includes('permission')) {
+    if (code === 1 || code === 'NOT_AUTHORIZED' || msg.includes('denied') || msg.includes('permission')) {
       return new Error(
         'Permesso di geolocalizzazione negato. Attivalo nelle impostazioni.'
       );

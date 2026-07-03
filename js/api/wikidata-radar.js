@@ -1,96 +1,83 @@
 /**
- * OrbiS — Wikidata Historical Radar Query
+ * OrbiS — Wikidata Historical Data Layer
  *
- * Fetches historically significant entities near a GPS coordinate using the
- * Wikidata SPARQL endpoint's wikibase:around geospatial service.
+ * Two entry points:
+ *   fetchGhostsOfHistory(lat, lng, radiusKm, signal) — all historical events
+ *     in range, categorized (instance-of class, part-of conflict, time) and
+ *     tagged with a narrative genre for the AI personas + trophy buckets.
+ *   findNearestEvent(lat, lng) — the single closest event with distance and
+ *     compass bearing, searched over a wide radius so the radar UI always
+ *     has something to point at even when nothing is in scan range.
  *
- * Italian-first design:
- *   - Label language preference is "it,en" — Wikidata returns the best
- *     available Italian label/description, falling back to English.
- *   - In practice, Italian coverage in Bologna, Rome, Florence etc. is
- *     near-complete for historical entities, giving rich native-language facts.
- *   - The resulting facts are formatted in Italian by radar-manager.js before
- *     being dispatched to the mt5-small AI worker.
+ * Robustness contract (the WDQS endpoint is slow and rate-limited):
+ *   - Descriptive User-Agent on every request (WDQS policy requirement —
+ *     anonymous UAs get throttled aggressively).
+ *   - 15 s per-attempt timeout chained to the caller's AbortSignal.
+ *   - Exponential back-off retry on HTTP 429/503.
+ *   - Errors NEVER reach the UI as throws: fetchGhostsOfHistory resolves []
+ *     and findNearestEvent resolves null. The only exception is AbortError,
+ *     rethrown so radar-manager can distinguish clean cancellation.
+ *   - Two-tier cache keyed by coarse geohash (precision 6 ≈ 1.2 km cell):
+ *     in-memory promise map for the session, plus a Preferences/localStorage
+ *     tier via storage.js with a TTL, so re-opening the app on the same
+ *     street corner doesn't re-hit the endpoint at all.
  *
- * Other design constraints:
- *   - Queries are filtered to a curated set of historical entity types only,
- *     preventing noise (shops, transport stops, etc.) from polluting the radar.
- *   - Cache keys are grid-snapped to ~1.1 km cells (2 decimal places) so that
- *     GPS jitter within the same neighbourhood reuses one cached result.
- *   - Supports AbortSignal for clean request cancellation.
- *   - Automatic retry with exponential back-off on HTTP 429 / 503.
+ * Italian-first: label language preference "it,en" — near-complete Italian
+ * coverage for historical entities in Italy, English fallback elsewhere.
  */
+
+import storage from '../storage.js';
+import { geohash, haversineDistance, bearing, compassDirection } from '../geo-math.js';
 
 const SPARQL_ENDPOINT = 'https://query.wikidata.org/sparql';
-const USER_AGENT = 'OrbiS-HistoricalRadar/1.0 (https://github.com/orbis-app)';
+const USER_AGENT = 'OrbiS-HistoricalRadar/1.0 (https://github.com/raik096/OrbiS; contact: alazzari@tai.it)';
 
-/**
- * Language preference for Wikidata labels.
- * "it" first — falls back to English only if no Italian label exists.
- * This is the primary quality lever for Italian narrative generation.
- */
 const LANG_PRIORITY = 'it,en';
 
 /**
  * Max result rows — MEMORY GUARD, do not raise.
  * A 10 km test-mode radius over Rome/Paris matches thousands of entities;
- * without a strict LIMIT the SPARQL response alone can exceed WebView memory
- * budgets. Rows are pre-sorted by coordinate proximity (ORDER BY ASC(?dist))
- * so the 20 we keep are always the structurally most relevant ones.
+ * rows are pre-sorted by proximity (ORDER BY ASC(?dist)) so the 20 kept are
+ * always the structurally most relevant.
  */
 const RESULT_LIMIT = 20;
+
+/** Wide search radius for findNearestEvent — "the radar is never empty". */
+const NEAREST_SEARCH_RADIUS_KM = 50;
 
 /** Retry config */
 const MAX_RETRIES = 3;
 const INITIAL_BACKOFF_MS = 2000;
 
-/**
- * Hard timeout per fetch attempt. If the user walks into a 4G dead zone the
- * request is aborted instead of hanging the scan pipeline indefinitely;
- * RadarManager then falls back to the "area offline" card.
- */
+/** Hard timeout per fetch attempt (4G dead-zone guard). */
 const FETCH_TIMEOUT_MS = 15000;
 
+/** TTL for the durable (Preferences/localStorage) cache tier. */
+const PERSISTED_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 h — history doesn't move
+
+/** Geohash precision for cache keys. 6 chars ≈ 1.2 km × 0.6 km cell. */
+const CACHE_GEOHASH_PRECISION = 6;
+
 /**
- * Historical entity type allowlist (Wikidata Q-ids).
- * Only entities whose P31 (instance of) or P279 (subclass of) matches one
- * of these classes are included in radar results.
- *
- * Q178561  — battle
- * Q198     — war
- * Q4       — death (historic notable)
- * Q3947    — house (historic)
- * Q839954  — archaeological site
- * Q483242  — monument
- * Q7777567 — historical event
- * Q12280   — bridge (historic structures)
- * Q23413   — castle
- * Q16748867— historic district
- * Q1549591 — municipality (former / destroyed)
- * Q57821   — fortification
- * Q2065736 — cultural property
- * Q3010369 — historical landmark
+ * Historical entity type allowlist (Wikidata Q-ids), matched via P31/P279*.
+ * Curated: prevents shops/transport noise from polluting the radar.
  */
 const HISTORICAL_TYPES = [
-  'wd:Q178561', // battle
-  'wd:Q198',    // war
-  'wd:Q839954', // archaeological site
-  'wd:Q483242', // monument
-  'wd:Q7777567', // historical event
-  'wd:Q23413',  // castle
-  'wd:Q57821',  // fortification
-  'wd:Q3010369', // historical landmark
-  'wd:Q2065736', // cultural property
+  'wd:Q178561',   // battle
+  'wd:Q198',      // war
+  'wd:Q839954',   // archaeological site
+  'wd:Q483242',   // monument
+  'wd:Q7777567',  // historical event
+  'wd:Q23413',    // castle
+  'wd:Q57821',    // fortification
+  'wd:Q3010369',  // historical landmark
+  'wd:Q2065736',  // cultural property
   'wd:Q16748867', // historic district
-  'wd:Q3947',   // historic house
+  'wd:Q3947',     // historic house
 ].join(' ');
 
 // ---------------------------------------------------------------------------
 // Genre classification (Pillar B)
-//
-// Each fact is tagged with a narrative genre so radar-manager.js can pick the
-// matching storytelling persona for the AI prompt and achievement-manager.js
-// can advance the right trophy bucket.
 //
 // Two-stage classifier:
 //   1. Structural — the matched Wikidata P31/P279 class (strongest signal).
@@ -106,9 +93,8 @@ const TYPE_GENRE = {
   Q57821: 'war',        // fortification
   Q3947: 'biography',   // historic house — lived-in places tell human stories
   Q23413: 'biography',  // castle — dynastic residence
-  // Q483242 monument, Q839954 archaeological site, Q7777567 historical event,
-  // Q3010369 landmark, Q2065736 cultural property, Q16748867 district
-  // → default 'heritage', refined by keywords below.
+  // monument / archaeological site / event / landmark / cultural property /
+  // district → default 'heritage', refined by keywords below.
 };
 
 /**
@@ -142,29 +128,30 @@ export function classifyGenre(typeQids, name, description) {
   return 'heritage';
 }
 
-/**
- * Grid-snap a coordinate to reduce cache fragmentation.
- * 2 decimal places ≈ 1.1 km precision.
- * @param {number} val
- * @returns {number}
- */
-function snapCoord(val) {
-  return Math.round(val * 100) / 100;
-}
-
-/** Module-level cache: cache key → Promise<Array> */
-const _cache = new Map();
+// ---------------------------------------------------------------------------
+// SPARQL construction
+// ---------------------------------------------------------------------------
 
 /**
- * Build the SPARQL query with Italian-first label preference.
+ * Build the around-query.
+ *
+ * Categorization triples:
+ *   ?type       — the matched historical class (instance-of, via P31/P279*)
+ *   ?partOfLabel — P361 "part of" (e.g. a battle's parent war); the label
+ *                  service auto-binds ?partOfLabel because ?partOf is selected
+ *   ?pointInTime / ?inception — P585 preferred for events, P571 for
+ *                  structures; both optional, merged client-side
+ *   ?location   — P625 WKT point, needed for bearing math client-side
+ *
  * @param {number} lat
  * @param {number} lng
  * @param {number} radiusKm
+ * @param {number} limit
  * @returns {string}
  */
-function buildQuery(lat, lng, radiusKm) {
+function buildQuery(lat, lng, radiusKm, limit = RESULT_LIMIT) {
   return `
-SELECT DISTINCT ?item ?itemLabel ?itemDescription ?dist ?inception ?type WHERE {
+SELECT ?item ?itemLabel ?itemDescription ?dist ?type ?location ?inception ?pointInTime ?partOf ?partOfLabel WHERE {
   SERVICE wikibase:around {
     ?item wdt:P625 ?location .
     bd:serviceParam wikibase:center "Point(${lng} ${lat})"^^geo:wktLiteral .
@@ -174,17 +161,21 @@ SELECT DISTINCT ?item ?itemLabel ?itemDescription ?dist ?inception ?type WHERE {
   ?item wdt:P31/wdt:P279* ?type .
   VALUES ?type { ${HISTORICAL_TYPES} }
   OPTIONAL { ?item wdt:P571 ?inception . }
-  # Italian-first: Wikidata resolves ?itemLabel and ?itemDescription in
-  # the best available language from this ordered preference list.
+  OPTIONAL { ?item wdt:P585 ?pointInTime . }
+  OPTIONAL { ?item wdt:P361 ?partOf . }
   SERVICE wikibase:label { bd:serviceParam wikibase:language "${LANG_PRIORITY}". }
 }
 ORDER BY ASC(?dist)
-LIMIT ${RESULT_LIMIT}
+LIMIT ${limit}
 `.trim();
 }
 
+// ---------------------------------------------------------------------------
+// Transport: timeout + retry + back-off
+// ---------------------------------------------------------------------------
+
 /**
- * Execute a SPARQL fetch with retry logic.
+ * Execute a SPARQL fetch with timeout and retry logic.
  * @param {string} sparql
  * @param {AbortSignal|null} signal
  * @param {number} attempt
@@ -196,8 +187,6 @@ async function fetchSparql(sparql, signal, attempt = 0) {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
   // Per-attempt timeout controller, chained to the caller's AbortSignal.
-  // Guarantees the scan pipeline can never hang on a stalled connection
-  // (4G dead zone) — the request self-aborts after FETCH_TIMEOUT_MS.
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   const onCallerAbort = () => controller.abort();
@@ -239,17 +228,37 @@ async function fetchSparql(sparql, signal, attempt = 0) {
   return response.json();
 }
 
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/** Parse a WKT "Point(lon lat)" literal into {lat, lng}. */
+function parseWktPoint(wkt) {
+  const m = /Point\(([-\d.]+)\s+([-\d.]+)\)/.exec(wkt || '');
+  return m ? { lng: parseFloat(m[1]), lat: parseFloat(m[2]) } : null;
+}
+
+/** Normalize a Wikidata date literal to a display year ("1918" / "52 a.C."). */
+function parseYear(rawDate) {
+  const m = (rawDate || '').match(/^(-?\d{1,4})/);
+  if (!m) return null;
+  const y = parseInt(m[1], 10);
+  return y < 0 ? `${Math.abs(y)} a.C.` : `${y}`;
+}
+
 /**
- * Parse SPARQL bindings into a clean array of facts.
+ * Parse SPARQL bindings into a clean array of categorized facts.
+ *
+ * An item matching several classes / several part-of parents yields one row
+ * per combination; the first pass folds rows into one entry per Q-id.
+ *
  * @param {Object} data - raw SPARQL JSON response
- * @returns {Array<{name:string, description:string, qid:string, year:string|null, genre:string}>}
+ * @returns {Array<{qid, name, description, year, lat, lng, distM, partOf, genre}>}
  */
 function parseBindings(data) {
   const bindings = data?.results?.bindings;
   if (!Array.isArray(bindings)) return [];
 
-  // An item matching several historical classes yields one row per class.
-  // First pass: fold rows into one entry per Q-id, collecting all its types.
   const byQid = new Map();
 
   for (const b of bindings) {
@@ -259,89 +268,166 @@ function parseBindings(data) {
     const typeQid = b.type?.value?.split('/').pop();
 
     if (byQid.has(qid)) {
-      if (typeQid) byQid.get(qid).typeQids.push(typeQid);
+      const entry = byQid.get(qid);
+      if (typeQid && !entry.typeQids.includes(typeQid)) entry.typeQids.push(typeQid);
+      // A later row may carry the part-of the first row lacked.
+      if (!entry.partOf && b.partOfLabel?.value) entry.partOf = b.partOfLabel.value;
       continue;
     }
 
     const name = b.itemLabel?.value || '';
     const description = b.itemDescription?.value || '';
 
-    // Skip entries that are just Q-ids (no label resolved) or have empty descriptions
-    if (!name || name.startsWith('Q') || (!description && !name)) continue;
+    // Skip label-less entries (name resolved to the bare Q-id).
+    if (!name || /^Q\d+$/.test(name)) continue;
 
-    const rawYear = b.inception?.value;
-    let year = null;
-    if (rawYear) {
-      const m = rawYear.match(/^(-?\d{4})/);
-      if (m) {
-        const y = parseInt(m[1]);
-        year = y < 0 ? `${Math.abs(y)} a.C.` : `${y}`;
-      }
-    }
+    const coords = parseWktPoint(b.location?.value);
 
-    byQid.set(qid, { name, description, qid, year, typeQids: typeQid ? [typeQid] : [] });
+    byQid.set(qid, {
+      qid,
+      name,
+      description,
+      // P585 (point in time) is the semantically right date for events;
+      // P571 (inception) is the fallback for structures.
+      year: parseYear(b.pointInTime?.value) ?? parseYear(b.inception?.value),
+      lat: coords?.lat ?? null,
+      lng: coords?.lng ?? null,
+      distM: b.dist?.value ? Math.round(parseFloat(b.dist.value) * 1000) : null,
+      partOf: b.partOfLabel?.value || null, // parent war/conflict/complex
+      typeQids: typeQid ? [typeQid] : [],
+    });
   }
 
-  // Second pass: tag each fact with its narrative genre.
   const results = [];
   for (const entry of byQid.values()) {
     const { typeQids, ...fact } = entry;
     fact.genre = classifyGenre(typeQids, fact.name, fact.description);
     results.push(fact);
   }
-
   return results;
 }
 
+// ---------------------------------------------------------------------------
+// Two-tier cache: in-memory promise map + durable storage with TTL
+// ---------------------------------------------------------------------------
+
+/** Session tier: cache key → Promise<Array>. Shares in-flight fetches too. */
+const _memoryCache = new Map();
+
 /**
- * Fetch historical entities near the given coordinates.
- *
- * @param {number} lat         - Latitude (WGS84)
- * @param {number} lng         - Longitude (WGS84)
- * @param {number} [radiusKm=0.5] - Search radius in kilometres
- * @param {AbortSignal|null} [signal=null] - Optional AbortSignal for cancellation
- * @returns {Promise<Array<{name:string, description:string, qid:string, year:string|null, genre:string}>>}
+ * Read the durable tier. Returns null on miss, expiry, or malformed entry.
+ * @param {string} key
+ * @returns {Promise<Array|null>}
  */
-export async function fetchGhostsOfHistory(lat, lng, radiusKm = 0.5, signal = null) {
-  // Grid-snap for cache stability
-  const snapLat = snapCoord(lat);
-  const snapLng = snapCoord(lng);
-  const cacheKey = `radar_${snapLat}_${snapLng}_${radiusKm}`;
-
-  if (_cache.has(cacheKey)) {
-    return _cache.get(cacheKey);
+async function _readDurableCache(key) {
+  const entry = await storage.get(`wdcache_${key}`, {
+    validate: (e) => e && typeof e.ts === 'number' && Array.isArray(e.facts),
+  });
+  if (!entry) return null;
+  if (Date.now() - entry.ts > PERSISTED_CACHE_TTL_MS) {
+    storage.remove(`wdcache_${key}`); // lazy eviction
+    return null;
   }
+  return entry.facts;
+}
 
-  const sparql = buildQuery(snapLat, snapLng, radiusKm);
+/** Write the durable tier (best-effort, never blocks the caller). */
+function _writeDurableCache(key, facts) {
+  storage.set(`wdcache_${key}`, { ts: Date.now(), facts }).catch(() => {});
+}
 
-  // Store promise (not result) so concurrent callers at same location share one fetch
-  const promise = fetchSparql(sparql, signal)
-    .then(parseBindings)
-    .catch((err) => {
-      // Evict failed entry so it's retried next time
-      _cache.delete(cacheKey);
-      if (err.name === 'AbortError') {
-        // Rethrow so RadarManager can detect cancellation
-        throw err;
-      }
-      console.error('[RadarQuery] fetchGhostsOfHistory failed:', err);
-      return [];
-    });
+/**
+ * Cache-through fetch shared by both public entry points.
+ * @param {string} key - geohash-based cache key
+ * @param {string} sparql
+ * @param {AbortSignal|null} signal
+ * @returns {Promise<Array>}
+ */
+function cachedQuery(key, sparql, signal) {
+  if (_memoryCache.has(key)) return _memoryCache.get(key);
 
-  _cache.set(cacheKey, promise);
+  const promise = (async () => {
+    const durable = await _readDurableCache(key);
+    if (durable) return durable;
 
-  // Evict after 10 minutes to allow fresh data on revisit
-  setTimeout(() => _cache.delete(cacheKey), 10 * 60 * 1000);
+    try {
+      const facts = parseBindings(await fetchSparql(sparql, signal));
+      _writeDurableCache(key, facts);
+      return facts;
+    } catch (err) {
+      _memoryCache.delete(key); // failed entry must be retried next time
+      if (err.name === 'AbortError') throw err; // clean cancellation
+      console.error('[RadarQuery] query failed:', err);
+      return []; // robustness contract: never throw network errors to the UI
+    }
+  })();
+
+  _memoryCache.set(key, promise);
+  // Session-tier expiry: allow a fresh look after 10 minutes on revisit.
+  setTimeout(() => _memoryCache.delete(key), 10 * 60 * 1000);
 
   return promise;
 }
 
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
 /**
- * Clear the entire radar query cache.
- * Exported for the Developer Test Mode panel so fresh Wikidata data is
- * fetched after changing the mock position or radius.
+ * Fetch all historical entities near the given coordinates.
+ *
+ * @param {number} lat
+ * @param {number} lng
+ * @param {number} [radiusKm=0.5]
+ * @param {AbortSignal|null} [signal=null]
+ * @returns {Promise<Array>} categorized facts — [] on no data OR any failure
+ */
+export async function fetchGhostsOfHistory(lat, lng, radiusKm = 0.5, signal = null) {
+  const cell = geohash(lat, lng, CACHE_GEOHASH_PRECISION);
+  const key = `radar_${cell}_${radiusKm}`;
+  return cachedQuery(key, buildQuery(lat, lng, radiusKm), signal);
+}
+
+/**
+ * Find the single closest historical event, however far, with distance and
+ * compass bearing from the user. Powers the "never empty" radar needle.
+ *
+ * @param {number} lat - user latitude
+ * @param {number} lng - user longitude
+ * @param {AbortSignal|null} [signal=null]
+ * @returns {Promise<{event: Object, distanceM: number, bearingDeg: number, direction: string}|null>}
+ *          null when nothing exists within NEAREST_SEARCH_RADIUS_KM or on failure
+ */
+export async function findNearestEvent(lat, lng, signal = null) {
+  const cell = geohash(lat, lng, CACHE_GEOHASH_PRECISION);
+  const key = `nearest_${cell}`;
+
+  // LIMIT 5, not 1: rows are (item × type × partOf) combinations, and the
+  // closest item can be dropped in parsing if label-less — a few spares
+  // guarantee a usable result without widening the payload meaningfully.
+  const facts = await cachedQuery(key, buildQuery(lat, lng, NEAREST_SEARCH_RADIUS_KM, 5), signal);
+  const event = facts[0];
+  if (!event) return null;
+
+  // Bearing needs coordinates; SPARQL dist is authoritative but we recompute
+  // from the exact user position (the cached result may be up to a cache
+  // cell away from where the user stands now).
+  if (event.lat === null || event.lng === null) {
+    return { event, distanceM: event.distM ?? 0, bearingDeg: 0, direction: 'N' };
+  }
+
+  const distanceM = Math.round(haversineDistance(lat, lng, event.lat, event.lng));
+  const bearingDeg = Math.round(bearing(lat, lng, event.lat, event.lng));
+
+  return { event, distanceM, bearingDeg, direction: compassDirection(bearingDeg) };
+}
+
+/**
+ * Clear the session cache tier (Developer Test Mode helper).
+ * The durable tier expires via TTL; test mode changes position anyway,
+ * which changes the geohash key.
  */
 export function clearRadarCache() {
-  _cache.clear();
-  console.log('[RadarQuery] Cache cleared');
+  _memoryCache.clear();
+  console.log('[RadarQuery] Session cache cleared');
 }

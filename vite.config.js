@@ -14,9 +14,20 @@ export default defineConfig({
     format: 'es',
   },
 
-  // Prevent Vite from pre-bundling transformers (it uses dynamic imports internally)
   optimizeDeps: {
+    // Don't pre-bundle transformers itself: it relies on dynamic imports and
+    // import.meta.url tricks that esbuild pre-bundling breaks.
     exclude: ['@xenova/transformers'],
+    // BUT its nested dependency onnxruntime-web MUST be pre-bundled.
+    // onnxruntime-web 1.14 ships only a webpack-UMD browser build
+    // (dist/ort-web.min.js — no ESM build exists in 1.14). When the parent
+    // package is excluded, Vite serves that UMD raw in the ES-module worker
+    // with no CJS interop; the UMD's internal require returns undefined and
+    // module evaluation dies with:
+    //   "Cannot read properties of undefined (reading 'registerBackend')"
+    // The `parent > child` notation pre-bundles (UMD → ESM) just the nested
+    // dep. See Vite docs: optimizeDeps.exclude caveats for nested CJS deps.
+    include: ['@xenova/transformers > onnxruntime-web'],
   },
 
   // Ensure .wasm files are treated as assets

@@ -1,5 +1,6 @@
 // OrbiS Service Worker
-const CACHE_NAME = 'orbis-cache-v1';
+// v2: flushes v1 caches that may hold broken pre-bundled AI worker modules.
+const CACHE_NAME = 'orbis-cache-v2';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

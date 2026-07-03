@@ -3,23 +3,25 @@
  *
  * Vite ES-module worker compatibility notes
  * ─────────────────────────────────────────
- * @xenova/transformers wraps onnxruntime-web (ORT). Inside a Vite-bundled
- * ES-module Worker the ORT backend registry is NOT fully populated at module
- * evaluation time. Any attempt to read or write env.backends.onnx.wasm at the
- * module top-level fires before ORT's own initializer has run, resulting in:
+ * @xenova/transformers wraps onnxruntime-web (ORT) 1.14.0, which ships ONLY a
+ * webpack-UMD browser build — no ESM. Two things must hold or this worker
+ * dies at import time / first inference:
  *
- *   TypeError: can't access property 'registerBackend', o is undefined
+ *   1. vite.config.js MUST pre-bundle the nested dep:
+ *        optimizeDeps.include: ['@xenova/transformers > onnxruntime-web']
+ *      Without it (parent excluded from optimization), the UMD is served raw
+ *      in the ES-module worker, its internal require returns undefined, and
+ *      module evaluation crashes with:
+ *        TypeError: … 'registerBackend' … undefined
  *
- * The three-part fix:
- *   1. env.allowLocalWasmCheck = false   — top-level, SAFE. Prevents a
- *      synchronous URL probe that also fires before ORT is ready.
- *   2. env.backends.onnx.wasm.proxy = false  — deferred, inside a function
- *      called right before pipeline(). This is the CRITICAL flag. Without it
- *      ORT attempts to create a SharedArrayBuffer multi-thread proxy inside the
- *      worker, which calls registerBackend() on the still-empty registry.
- *   3. env.backends.onnx.wasm.numThreads = 1 + simd = false — also deferred,
- *      reduces memory pressure and avoids SIMD feature-detection crashes on
- *      older Android WebViews.
+ *   2. The ORT .wasm binaries are SELF-HOSTED under public/ort/ and
+ *      env.backends.onnx.wasm.wasmPaths points there (set below, deferred).
+ *      transformers' default is a jsdelivr CDN URL — blocked by CSP and
+ *      unreachable offline in the WebView.
+ *
+ * The version pair is pinned: @xenova/transformers 2.17.2 declares
+ * onnxruntime-web 1.14.0, enforced as a singleton via package.json
+ * "overrides" so future installs can't introduce a second copy.
  */
 
 import { env, pipeline } from '@xenova/transformers';
@@ -29,7 +31,6 @@ import { env, pipeline } from '@xenova/transformers';
 // ---------------------------------------------------------------------------
 
 env.allowLocalModels    = false;
-env.allowLocalWasmCheck = false;   // Stop the WASM URL probe that fires too early
 env.useBrowserCache     = true;    // Uses Cache API, not localStorage → Android safe
 
 // ---------------------------------------------------------------------------
@@ -44,11 +45,17 @@ function _configureOrtBackends() {
     const wasm = env.backends?.onnx?.wasm;
     if (!wasm) return; // ORT not yet ready — will be called again next attempt
 
-    // proxy: false  ← THE KEY FIX
-    // When proxy is true (ORT's default inside workers), it creates a
-    // SharedArrayBuffer-based multi-thread coordinator and calls registerBackend()
-    // on the registry before it's fully built → crash. Disabling the proxy
-    // forces ORT to run single-threaded in the worker itself, which is correct.
+    // wasmPaths: SELF-HOSTED  ← critical for the Capacitor WebView.
+    // transformers.js defaults this to https://cdn.jsdelivr.net/... which is
+    // (a) not in our CSP connect-src and (b) unreachable offline / in flaky
+    // 4G. The binaries live in public/ort/ (ort-wasm.wasm + ort-wasm-simd.wasm,
+    // pinned to onnxruntime-web 1.14.0 via package.json overrides) and Vite
+    // copies them to the app root, so this root-relative prefix resolves in
+    // dev (http://localhost:*/ort/) and native (https://localhost/ort/) alike.
+    wasm.wasmPaths  = '/ort/';
+
+    // proxy: false — inside a worker ORT must not spawn its own
+    // SharedArrayBuffer proxy worker; run inference on this thread.
     wasm.proxy      = false;
 
     // numThreads: 1  — single thread is both safer and equally fast for small
@@ -57,12 +64,13 @@ function _configureOrtBackends() {
 
     // simd: false  — disables SIMD auto-detection. Some older Android WebViews
     // report SIMD support but crash when SIMD code actually executes. Disabling
-    // it picks the scalar WASM path which is universally supported.
+    // it picks the scalar WASM path (ort-wasm.wasm) which is universally
+    // supported; ort-wasm-simd.wasm is shipped too in case defaults ever apply.
     wasm.simd       = false;
 
   } catch (_) {
     // Non-fatal: if backends is still not ready, ORT will use its own defaults.
-    // The proxy:false setting is the important one; the others are optional.
+    // The wasmPaths/proxy settings are the important ones.
   }
 }
 
@@ -169,6 +177,19 @@ function normalizeText(text) {
     .slice(0, 2048); // mt5-small practical token cap
 }
 
+/**
+ * Reject degenerate generations: sentinel tokens, too short, or mostly
+ * non-letter noise. Anything failing this is worse than the template.
+ * @param {string} summary
+ * @returns {boolean}
+ */
+function _isUsableSummary(summary) {
+  if (!summary || summary.length < 30) return false;
+  if (summary.includes('<extra_id')) return false;
+  const letters = (summary.match(/\p{L}/gu) || []).length;
+  return letters / summary.length > 0.6;
+}
+
 self.addEventListener('message', async (event) => {
   const { id, text, type } = event.data || {};
 
@@ -191,7 +212,16 @@ self.addEventListener('message', async (event) => {
       : `summarize: ${rawText}`;
 
     const output  = await summarizer(input, SUMMARY_OPTIONS);
-    const summary = output?.[0]?.summary_text?.trim() || rawText;
+    const summary = output?.[0]?.summary_text?.trim() || '';
+
+    // Degenerate-output gate: raw mt5 checkpoints can emit span-corruption
+    // sentinels ("<extra_id_0>") or near-empty strings instead of prose.
+    // Treat that as a failure — the bus resolves it with the template
+    // narrative, which is always better than model garbage on screen.
+    if (!_isUsableSummary(summary)) {
+      emit('error', { id, message: `Degenerate model output (${summary.slice(0, 40)}…)` });
+      return;
+    }
 
     emit('result', { id, summary });
 

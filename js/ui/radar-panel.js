@@ -89,8 +89,11 @@ class RadarPanel {
       return;
     }
 
-    if (type === 'model_error') {
-      this.showError('Modello AI non disponibile.');
+    if (type === 'model_error' || type === 'model_oom') {
+      // Not an error state for the user: the worker bus resolves the request
+      // with a template narrative right after this event. Keep the skeleton
+      // up until that result lands instead of flashing an error card.
+      this._setBody(this._buildScanningHTML(true));
       return;
     }
 

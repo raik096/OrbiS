@@ -16,6 +16,7 @@ import DevTestPanel from './dev/dev-test-panel.js';
 import { clearRadarCache } from './api/wikidata-radar.js';
 import profileManager from './profile-manager.js';
 import achievementManager from './achievement-manager.js';
+import notificationManager from './notification-manager.js';
 import TrophyToast from './ui/trophy-toast.js';
 
 class OrbiSApp {
@@ -61,6 +62,26 @@ class OrbiSApp {
     // Trophy unlock notifications
     this.trophyToast.init();
     achievementManager.onUnlock((trophy) => this.trophyToast.show(trophy));
+
+    // OS notification channel + permission (no-op on web). Not awaited:
+    // the permission dialog must never block map boot.
+    notificationManager.init();
+
+    // Tap on a discovery notification → open the radar panel for that spot.
+    // The Wikidata layer answers from cache, so this is instant offline.
+    notificationManager.onTap(({ lat, lng }) => {
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        this.mapView.map?.flyTo([lat, lng], 15, { duration: 1 });
+        this.radarManager.resumePendingReveal({ lat, lng });
+      }
+    });
+
+    // Returning to foreground → narrate any discovery parked while locked.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        this.radarManager.resumePendingReveal();
+      }
+    });
 
     // Initialize map (hidden behind splash)
     this.mapView.init('map');
@@ -462,6 +483,18 @@ class OrbiSApp {
   }
 
   _registerServiceWorker() {
+    // NEVER register the cache-first service worker against the Vite dev
+    // server: it would cache transformed modules and optimized deps, so code
+    // changes (and bug fixes) keep being served stale. Statically replaced
+    // at build time, so production still registers it.
+    if (import.meta.env.DEV) {
+      // Clean up any SW a previous dev session may have registered.
+      navigator.serviceWorker?.getRegistrations?.().then((regs) => {
+        regs.forEach((r) => r.unregister());
+      });
+      return;
+    }
+
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
         navigator.serviceWorker
