@@ -1,0 +1,13 @@
+{
+  "regions": [
+    {
+      "id": "firenze",
+      "label": "Firenze — centro storico",
+      "lat": 43.7696,
+      "lng": 11.2558,
+      "radiusKm": 1.5,
+      "places": 20,
+      "updatedAt": "2026-07-03T20:58:49.999Z"
+    }
+  ]
+}

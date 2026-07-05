@@ -9,6 +9,10 @@ class OverpassAPI {
     this.cache = new Map();
   }
 
+  // Client-side timeout (ms). The Overpass query uses [timeout:25] for
+  // server-side execution, but that doesn't guard against TCP/header stalls.
+  static get CLIENT_TIMEOUT_MS() { return 30000; }
+
   /**
    * Query POIs near given coordinates.
    * @param {number} lat
@@ -35,12 +39,21 @@ class OverpassAPI {
     `;
 
     try {
-      const response = await fetch(this.baseUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: `data=${encodeURIComponent(query)}`,
-      });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), OverpassAPI.CLIENT_TIMEOUT_MS);
+      let response;
+      try {
+        response = await fetch(this.baseUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: `data=${encodeURIComponent(query)}`,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
 
+      if (!response.ok) throw new Error(`Overpass HTTP ${response.status}`);
       const data = await response.json();
 
       if (!data.elements || data.elements.length === 0) {

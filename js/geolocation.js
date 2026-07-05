@@ -144,12 +144,21 @@ class Geolocation {
     return new Promise((resolve, reject) => {
       let settled = false;
       let tempId = null;
+      // Set to true when finish() fires before addWatcher's Promise resolves
+      // with the watcher id. The .then() handler checks this flag and removes
+      // the watcher once it has the id in hand.
+      let pendingCleanup = false;
 
       const finish = (fn, value) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (tempId) BackgroundGeolocation.removeWatcher({ id: tempId }).catch(() => {});
+        if (tempId) {
+          BackgroundGeolocation.removeWatcher({ id: tempId }).catch(() => {});
+        } else {
+          // tempId hasn't arrived yet — flag for removal once .then() fires
+          pendingCleanup = true;
+        }
         fn(value);
       };
 
@@ -175,7 +184,9 @@ class Geolocation {
         }
       ).then((id) => {
         tempId = id;
-        if (settled) BackgroundGeolocation.removeWatcher({ id }).catch(() => {});
+        // Remove the watcher if finish() already fired (settled=true) OR if
+        // the callback ran before we had tempId (pendingCleanup=true).
+        if (settled || pendingCleanup) BackgroundGeolocation.removeWatcher({ id }).catch(() => {});
       }).catch((err) => finish(reject, this._handleError(err)));
     });
   }

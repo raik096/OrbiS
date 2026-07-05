@@ -111,6 +111,12 @@ class DevTestPanel {
           <button class="dev-btn dev-btn--ghost" id="dev-clear-cache">
             🗑 Svuota cache
           </button>
+          <button class="dev-btn dev-btn--ghost" id="dev-ai-bench">
+            🧪 AI Bench
+          </button>
+          <button class="dev-btn dev-btn--ghost" id="dev-gate-reset">
+            🚪 Reset gate
+          </button>
         </div>
 
         <div class="dev-status" id="dev-status">Pronto</div>
@@ -176,6 +182,20 @@ class DevTestPanel {
       } else {
         this._setStatus('⚠️ Inserisci coordinate prima di scansionare', 'warn');
       }
+    });
+
+    // AI benchmark screen (measurement harness). 'virtual:bench-panel' is
+    // aliased in vite.config.js: the real panel in dev / VITE_AI_BENCH=1
+    // builds, a stub in lean production builds.
+    $('dev-ai-bench').addEventListener('click', async () => {
+      const { default: BenchPanel } = await import('virtual:bench-panel');
+      (this._benchPanel ||= new BenchPanel()).open();
+    });
+
+    // Device-gate reset (probe re-runs on next reload)
+    $('dev-gate-reset').addEventListener('click', async () => {
+      await window.__orbis_debug?.deviceGate?.reset();
+      this._setStatus('🚪 Gate azzerato — ricarica per rieseguire il collaudo', 'ok');
     });
 
     // Clear cache button

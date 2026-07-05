@@ -16,6 +16,8 @@ const STATIC_ASSETS = [
   '/js/ui/detail-panel.js',
   '/js/ui/splash-screen.js',
   '/js/ui/poi-list.js',
+  '/narrations/index.json',
+  '/narrations/pack-firenze.json',
   '/manifest.json',
   '/icons/icon-192x192.png',
   '/icons/icon-512x512.png'
@@ -49,18 +51,26 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Network-first for API calls
+  // Network-first for API calls — no SW caching here.
+  // Wikipedia, Overpass, and Wikidata responses are already managed by the
+  // app's two-tier cache (wikidata-radar.js + storage.js) with proper TTLs.
+  // Double-caching them in the SW caused quota exhaustion and stale content.
   if (
     url.hostname.includes('wikipedia.org') ||
     url.hostname.includes('overpass-api.de') ||
-    url.hostname.includes('wikidata.org') ||
-    url.hostname.includes('tile.openstreetmap.org') ||
-    url.hostname.includes('basemaps.cartocdn.com')
+    url.hostname.includes('wikidata.org')
   ) {
+    event.respondWith(
+      fetch(event.request).catch(() => caches.match(event.request))
+    );
+    return;
+  }
+
+  // Map tiles from CartoCDN — cache for offline map rendering.
+  if (url.hostname.includes('basemaps.cartocdn.com')) {
     event.respondWith(
       fetch(event.request)
         .then((response) => {
-          // Cache successful API responses
           if (response.ok) {
             const responseClone = response.clone();
             caches.open(CACHE_NAME).then((cache) => {
@@ -69,9 +79,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => {
-          return caches.match(event.request);
-        })
+        .catch(() => caches.match(event.request))
     );
     return;
   }

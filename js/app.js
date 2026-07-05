@@ -16,8 +16,13 @@ import DevTestPanel from './dev/dev-test-panel.js';
 import { clearRadarCache } from './api/wikidata-radar.js';
 import profileManager from './profile-manager.js';
 import achievementManager from './achievement-manager.js';
+import deviceGate from './gate/device-gate.js';
+import narrationEngine from './narration-engine.js';
+import SettingsPanel from './ui/settings-panel.js';
 import notificationManager from './notification-manager.js';
 import TrophyToast from './ui/trophy-toast.js';
+import TrophyRoom from './ui/trophy-room.js';
+import DirectionRadar from './ui/direction-radar.js';
 
 class OrbiSApp {
   constructor() {
@@ -58,6 +63,33 @@ class OrbiSApp {
     // exists before the first radar scan can record discoveries.
     await profileManager.init();
     await achievementManager.init();
+
+    // Device capability gate — first launch runs the empirical probe screen;
+    // later launches resolve instantly from the persisted verdict. FAIL is
+    // never a dead end: degraded "Modalità Archivio" IS the current pack-based
+    // narration flow, so every code path below works for every verdict.
+    await deviceGate.ensureVerdict();
+
+    // On-device narration engine (inert no-op for Archivio devices).
+    narrationEngine.init();
+
+    // PASS / accepted-WARN: welcome sequence over the REAL model download.
+    // Skippable; on failure the app opens in Archivio (session-only degrade).
+    if (narrationEngine.allowedByGate()) {
+      const { default: WelcomeScreen } = await import('./ui/welcome-screen.js');
+      const outcome = await new WelcomeScreen({ engine: narrationEngine }).run();
+      console.log(`[App] Welcome outcome: ${outcome}`);
+    }
+
+    // User settings (⚙): predictive narration + low-power toggles.
+    new SettingsPanel().init();
+
+    // Trophy Room (🏆): collection album fed by achievement-manager.
+    new TrophyRoom().init();
+
+    // Directional radar — always points to the nearest historical event.
+    this.directionRadar = new DirectionRadar({ geo: this.geo, mapView: this.mapView });
+    this.directionRadar.init();
 
     // Trophy unlock notifications
     this.trophyToast.init();
@@ -112,7 +144,7 @@ class OrbiSApp {
     window.__orbis_clearRadarCache = clearRadarCache;
 
     // Debug handles for the dev panel / manual console testing
-    window.__orbis_debug = { profileManager, achievementManager };
+    window.__orbis_debug = { profileManager, achievementManager, deviceGate };
 
     // Initialize Developer Test Mode panel (no-op on non-localhost)
     this.devPanel.init();
@@ -218,6 +250,9 @@ class OrbiSApp {
   async _loadPOIs(lat, lon) {
     if (this.isLoading) return;
     this.isLoading = true;
+    // Clear markers only after confirming we will actually perform a load,
+    // so a guard-triggered no-op never leaves the map blank.
+    this.mapView.clearPOIMarkers();
     this._showLoading(true);
 
     try {
@@ -296,13 +331,12 @@ class OrbiSApp {
       reloadBtn.innerHTML = Icons.radar;
       reloadBtn.addEventListener('click', async () => {
         if (this.currentPosition) {
-          // Clear existing
-          this.mapView.clearPOIMarkers();
           this.mapView.showRadiusCircle(
             this.currentPosition.lat,
             this.currentPosition.lon,
             this.searchRadius
           );
+          // clearPOIMarkers is called inside _loadPOIs after the isLoading guard.
           await this._loadPOIs(this.currentPosition.lat, this.currentPosition.lon);
         }
       });
@@ -458,7 +492,8 @@ class OrbiSApp {
           this.currentPosition.lon,
           this.searchRadius
         );
-        this.mapView.clearPOIMarkers();
+        // clearPOIMarkers is now called inside _loadPOIs after the isLoading guard,
+        // so clearing here would blank the map if a load is already in flight.
         await this._loadPOIs(this.currentPosition.lat, this.currentPosition.lon);
       }
     });
@@ -515,5 +550,10 @@ class OrbiSApp {
 // ==========================================
 document.addEventListener('DOMContentLoaded', () => {
   const app = new OrbiSApp();
-  app.init();
+  app.init().catch((err) => {
+    console.error('[OrbiS] Fatal boot error:', err);
+    // Best-effort: surface something to the user rather than a silent blank screen.
+    const splashError = document.querySelector('.splash-error');
+    if (splashError) splashError.textContent = 'Errore di avvio. Riavvia l\'app.';
+  });
 });

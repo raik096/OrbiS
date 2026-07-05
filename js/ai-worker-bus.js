@@ -1,9 +1,12 @@
 /**
  * OrbiS — AI Worker Bus
  *
- * A singleton wrapper around ai-worker.js. Both POIManager and RadarManager
- * import THIS module — never instantiate Workers themselves — so the mt5-small
- * model is downloaded and compiled once, shared across both call sites.
+ * Gate-driven: OFF until narration-engine.js calls setEnabled(true), which
+ * happens ONLY for devices whose capability-gate verdict is PASS (or WARN
+ * accepted by the user). FAIL / Modalità Archivio devices never enable the
+ * bus: every summarize() resolves instantly with a template summary and the
+ * worker (and its 750 MB model download) is never touched.
+ * Dev override for the dev server: `localStorage['orbis:dev-ai'] = '1'`.
  *
  * Failure contract (the load-bearing part):
  *   A summarize() request NEVER surfaces a worker failure to the caller.
@@ -41,6 +44,25 @@ let _seq = 0;
  * summary and the worker is never touched again this session.
  */
 let _fallbackActive = false;
+
+/** Gate-controlled switch — set by narration-engine after the device gate. */
+let _enabled = false;
+
+/** Dev-server override, independent of the gate. */
+function _devAIEnabled() {
+  try {
+    return import.meta.env.DEV && localStorage.getItem('orbis:dev-ai') === '1';
+  } catch (_) {
+    return false;
+  }
+}
+
+function _aiAllowed() {
+  return _enabled || _devAIEnabled();
+}
+
+/** Listeners for model lifecycle events (preload progress/ready/error). */
+const _modelListeners = new Set();
 
 // ---------------------------------------------------------------------------
 // Template fallback
@@ -99,7 +121,7 @@ function _activateFallback(reason) {
   for (const [pendingId, handlers] of _pending) {
     _pending.delete(pendingId);
     try {
-      handlers.onResult(_templateFallback(handlers._text));
+      handlers.onResult(_templateFallback(handlers._text), { template: true });
     } catch (err) {
       console.error('[AIWorkerBus] Fallback handler failed:', err);
     }
@@ -117,13 +139,16 @@ function _activateFallback(reason) {
 // Worker lifecycle
 // ---------------------------------------------------------------------------
 
-function _getWorker() {
+async function _getWorker() {
   if (_worker) return _worker;
+  if (!_aiAllowed()) return null;
 
-  // Vite bundled worker — ES module format (see vite.config.js worker.format:'es').
-  _worker = new Worker(new URL('./workers/ai-worker.js', import.meta.url), {
-    type: 'module',
-  });
+  // Static specifier: the worker chunk ships in every build now — devices
+  // that PASS the gate run it in production. Runtime access stays behind
+  // _aiAllowed(), so Archivio devices never instantiate it.
+  const { createAIWorker } = await import('./ai-worker-host.js');
+  if (_worker) return _worker; // race: another call resolved first
+  _worker = createAIWorker();
 
   _worker.addEventListener('message', (event) => {
     const { type, id, summary, message, status, progress, file, model } =
@@ -131,9 +156,18 @@ function _getWorker() {
 
     // ---------- Progress / lifecycle broadcast ----------
     if (type === 'progress' || type === 'model_ready') {
+      for (const l of _modelListeners) {
+        try { l({ type, status, progress, file, model, message }); } catch (_) { /* listener bug */ }
+      }
       for (const handlers of _pending.values()) {
         handlers.onProgress?.({ type, status, progress, file, model, message });
       }
+      return;
+    }
+
+    // ---------- Cooperative abort acknowledged: drop silently ----------
+    if (type === 'aborted') {
+      _pending.delete(id);
       return;
     }
 
@@ -141,6 +175,9 @@ function _getWorker() {
     if (type === 'model_error' || type === 'model_oom') {
       // Let listeners know (e.g. to show an "AI semplificata" notice) BEFORE
       // resolving them with templates.
+      for (const l of _modelListeners) {
+        try { l({ type, message }); } catch (_) { /* listener bug */ }
+      }
       for (const handlers of _pending.values()) {
         handlers.onProgress?.({ type, message });
       }
@@ -155,13 +192,16 @@ function _getWorker() {
     _pending.delete(id);
 
     if (type === 'result') {
-      handlers.onResult(summary);
+      if (event.data.perf) {
+        console.log(`[AIWorkerBus] Generation: ${event.data.perf.generationMs} ms, heap ${event.data.perf.peakHeapMB ?? '?'} MB`);
+      }
+      handlers.onResult(summary, { template: false, perf: event.data.perf });
     } else if (type === 'error') {
       // A worker-side failure for this request: honour the failure contract —
       // template, not error. (Model-level causes will also have flipped the
       // fallback flag via model_error/model_oom above.)
       console.warn('[AIWorkerBus] Worker request failed, using template:', message);
-      handlers.onResult(_templateFallback(handlers._text));
+      handlers.onResult(_templateFallback(handlers._text), { template: true });
     }
   });
 
@@ -190,19 +230,20 @@ const aiWorkerBus = {
    *
    * @param {string} text - Raw text to summarize
    * @param {Object} handlers
-   * @param {(summary: string) => void} handlers.onResult
+   * @param {(summary: string, meta?: {template: boolean, perf?: Object}) => void} handlers.onResult
+   *        meta.template is true when the summary is a fallback template, not model prose
    * @param {(err: Error) => void}      handlers.onError - caller-side errors only
    * @param {(evt: Object) => void}     [handlers.onProgress]
    * @param {string}                    [handlers.idPrefix]  - Namespacing prefix
    * @returns {string} request id (pass to cancel())
    */
-  summarize(text, { onResult, onError, onProgress, idPrefix = 'req' } = {}) {
+  summarize(text, { onResult, onError, onProgress, system, idPrefix = 'req' } = {}) {
     const id = `${idPrefix}-${++_seq}`;
 
-    // Fast-path: fallback mode — resolve immediately, skip worker.
-    // queueMicrotask so callers always get an async response.
-    if (_fallbackActive) {
-      queueMicrotask(() => (onResult || (() => {}))(_templateFallback(text || '')));
+    // Fast-path: template resolution — the path for Archivio devices and
+    // after a fatal worker condition. queueMicrotask keeps responses async.
+    if (!_aiAllowed() || _fallbackActive) {
+      queueMicrotask(() => (onResult || (() => {}))(_templateFallback(text || ''), { template: true }));
       return id;
     }
 
@@ -214,21 +255,77 @@ const aiWorkerBus = {
       _text: text,
     });
 
-    _getWorker().postMessage({ type: 'summarize', id, text });
+    // `system` carries the genre persona for the chat template (Qwen2.5);
+    // omitted for plain-text callers → worker uses its default persona.
+    _getWorker().then((worker) => {
+      if (worker && _pending.has(id)) worker.postMessage({ type: 'summarize', id, text, system });
+    });
     return id;
   },
 
   /**
-   * Cancel a pending request (removes handlers so result is silently dropped).
+   * Enable/disable on-device generation. Called by narration-engine.js after
+   * the device gate resolves — NEVER call with true for Archivio devices.
+   */
+  setEnabled(value) {
+    _enabled = !!value;
+  },
+
+  /** True when generation is currently permitted (gate or dev override). */
+  isEnabled() {
+    return _aiAllowed() && !_fallbackActive;
+  },
+
+  /**
+   * Load the model without generating (drives the welcome-screen download).
+   * Resolves on model_ready; rejects on model_error/OOM/crash (fallback mode
+   * activates internally, so callers can simply degrade).
+   * @param {(evt: Object) => void} [onProgress]
+   */
+  preloadModel(onProgress) {
+    return new Promise((resolve, reject) => {
+      if (!_aiAllowed()) { reject(new Error('AI disabled')); return; }
+      if (_fallbackActive) { reject(new Error('AI in fallback mode')); return; }
+
+      const listener = (evt) => {
+        onProgress?.(evt);
+        if (evt.type === 'model_ready') { _modelListeners.delete(listener); resolve(); }
+        if (evt.type === 'model_error' || evt.type === 'model_oom') {
+          _modelListeners.delete(listener);
+          reject(new Error(evt.message || evt.type));
+        }
+      };
+      _modelListeners.add(listener);
+
+      _getWorker().then((worker) => {
+        if (!worker) { _modelListeners.delete(listener); reject(new Error('AI disabled')); return; }
+        worker.postMessage({ type: 'preload' });
+      });
+    });
+  },
+
+  /**
+   * Cancel a pending request. Also interrupts it inside the worker if it is
+   * the one currently generating (cooperative, next-token boundary).
    * @param {string} id
    */
   cancel(id) {
     _pending.delete(id);
+    try { _worker?.postMessage({ type: 'abort', id }); } catch (_) { /* dead worker */ }
   },
 
   /** Returns true if the worker has been instantiated at least once. */
   isActive() {
     return _worker !== null;
+  },
+
+  /**
+   * DEV/TEST ONLY: ask the live worker to throw an uncaught error, exercising
+   * the crash → template-fallback path end-to-end (see '__dev_crash' in
+   * ai-worker.js). No-op when no worker is running. Never call in app code.
+   */
+  _devCrash() {
+    _worker?.postMessage({ type: '__dev_crash' });
   },
 
   /**

@@ -9,7 +9,7 @@ import Icons from '../icons.js';
 
 class HistoryPanel {
   constructor() {
-    this.element   = null;
+    this.element = null;
     this.isVisible = false;
   }
 
@@ -133,10 +133,10 @@ class HistoryPanel {
     const sourcesHTML = sources.length > 0 ? `
       <div class="history-sources-row">
         ${sources.slice(0, 8).map(s => {
-          const href = s.url ? `href="${this._esc(s.url)}" target="_blank" rel="noopener"` : '';
-          const tag  = s.url ? 'a' : 'span';
-          return `<${tag} ${href} class="history-source-chip history-source-${this._esc(s.type)}">${this._esc(s.label)}</${tag}>`;
-        }).join('')}
+      const href = s.url ? `href="${this._esc(s.url)}" target="_blank" rel="noopener"` : '';
+      const tag = s.url ? 'a' : 'span';
+      return `<${tag} ${href} class="history-source-chip history-source-${this._esc(s.type)}">${this._esc(s.label)}</${tag}>`;
+    }).join('')}
       </div>` : '';
 
     return `

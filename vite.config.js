@@ -1,6 +1,65 @@
 import { defineConfig } from 'vite';
+import { fileURLToPath } from 'node:url';
+import { createReadStream, mkdirSync, copyFileSync } from 'node:fs';
 
-export default defineConfig({
+const ORT_DIST = fileURLToPath(new URL('./node_modules/onnxruntime-web/dist/', import.meta.url));
+const ORT_FILES = {
+  'ort-wasm-simd-threaded.asyncify.wasm': 'application/wasm',
+  'ort-wasm-simd-threaded.asyncify.mjs': 'text/javascript',
+};
+
+/**
+ * Serves /ort/* from the installed onnxruntime-web in dev (no copy step, can
+ * never drift from the JS), and copies the files into dist/ort at build time.
+ * Shipped in EVERY build since the device-gate probe worker (first-run
+ * capability check) needs the runtime on real devices.
+ */
+function ortAssetsPlugin() {
+  return {
+    name: 'orbis-ort-assets',
+    configureServer(server) {
+      server.middlewares.use('/ort', (req, res, next) => {
+        const file = (req.url || '').split('?')[0].replace(/^\//, '');
+        const type = ORT_FILES[file];
+        if (!type) return next();
+        res.setHeader('Content-Type', type);
+        createReadStream(ORT_DIST + file).pipe(res);
+      });
+    },
+    generateBundle(_, bundle) {
+      // ORT's ESM references its wasm via import.meta.url, so rollup emits a
+      // hashed duplicate (~23 MB) into assets/. It is dead weight: every
+      // worker sets wasmPaths to /ort/ before any load, so the hashed copy
+      // can never be fetched. Drop it from the bundle.
+      for (const key of Object.keys(bundle)) {
+        if (/ort-wasm.*\.wasm$/.test(key)) delete bundle[key];
+      }
+    },
+    closeBundle() {
+      const out = fileURLToPath(new URL('./dist/ort/', import.meta.url));
+      mkdirSync(out, { recursive: true });
+      for (const file of Object.keys(ORT_FILES)) copyFileSync(ORT_DIST + file, out + file);
+    },
+  };
+}
+
+export default defineConfig(({ command }) => ({
+  plugins: [ortAssetsPlugin()],
+  resolve: {
+    alias: {
+      // AI benchmark harness: real module only in the dev server or in an
+      // explicit measurement build (VITE_AI_BENCH=1 npm run build); a stub
+      // otherwise, so the bench worker + transformers + ~23 MB ONNX wasm can
+      // never leak into the lean production bundle. (Dead-branch dynamic
+      // imports are NOT enough — rollup emits their chunks regardless.)
+      'virtual:bench-panel': fileURLToPath(new URL(
+        command === 'serve' || process.env.VITE_AI_BENCH === '1'
+          ? './js/dev/bench-panel.js'
+          : './js/dev/bench-stub.js',
+        import.meta.url,
+      )),
+    },
+  },
   // Build target: modern browsers + Android WebView (Chromium-based)
   build: {
     outDir: 'dist',
@@ -9,25 +68,20 @@ export default defineConfig({
     assetsInlineLimit: 0,
   },
 
-  // Web Worker configuration: ES module format required for @xenova/transformers
+  // Web Worker configuration: ES module format required for @huggingface/transformers
   worker: {
     format: 'es',
   },
 
   optimizeDeps: {
-    // Don't pre-bundle transformers itself: it relies on dynamic imports and
+    // Don't pre-bundle transformers: it relies on dynamic imports and
     // import.meta.url tricks that esbuild pre-bundling breaks.
-    exclude: ['@xenova/transformers'],
-    // BUT its nested dependency onnxruntime-web MUST be pre-bundled.
-    // onnxruntime-web 1.14 ships only a webpack-UMD browser build
-    // (dist/ort-web.min.js — no ESM build exists in 1.14). When the parent
-    // package is excluded, Vite serves that UMD raw in the ES-module worker
-    // with no CJS interop; the UMD's internal require returns undefined and
-    // module evaluation dies with:
-    //   "Cannot read properties of undefined (reading 'registerBackend')"
-    // The `parent > child` notation pre-bundles (UMD → ESM) just the nested
-    // dep. See Vite docs: optimizeDeps.exclude caveats for nested CJS deps.
-    include: ['@xenova/transformers > onnxruntime-web'],
+    // NOTE (v2 → v4 migration): the old @xenova/transformers needed its
+    // nested onnxruntime-web force-included here because 1.14 was UMD-only
+    // and raw serving crashed the worker ("registerBackend … undefined").
+    // @huggingface/transformers v4 pulls onnxruntime-web 1.26+ which ships
+    // real ESM — raw serving works, no `include` needed.
+    exclude: ['@huggingface/transformers'],
   },
 
   // Ensure .wasm files are treated as assets
@@ -42,7 +96,9 @@ export default defineConfig({
     headers: {
       'Content-Security-Policy': [
         "default-src 'self'",
-        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://unpkg.com",
+        // blob: — transformers v4 loads the self-hosted ORT .mjs wasm-factory
+        // from a Blob URL when wasmPaths is an {mjs, wasm} object.
+        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://unpkg.com",
         "style-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",
         "img-src 'self' data: blob: https://*.cartocdn.com https://*.openstreetmap.org https://*.wikimedia.org https://*.wikipedia.org https://*.wikidata.org",
@@ -52,4 +108,4 @@ export default defineConfig({
       ].join('; '),
     },
   },
-});
+}));

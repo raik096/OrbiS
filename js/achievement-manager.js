@@ -20,15 +20,30 @@ const STATE_KEY = 'achievements';
 const SCHEMA_VERSION = 1;
 
 /**
- * Trophy definitions.
+ * Trophy REGISTRY — the single place trophies are defined. Adding a trophy
+ * is ONE entry here; the toast, the Trophy Room grid, progress bars, rarity
+ * styling and persistence all follow from the data. Never touch UI code.
  *
- * bucket   — progress counter the trophy reads from. Buckets are derived
- *            from a fact's `genre` (see wikidata-radar.js classifier) plus
- *            an era split for war sites:
- *              war-ancient  — war facts with year < 1900 or no year
- *              war-modern   — war facts with year ≥ 1900
- *              biography / love / folklore / heritage — direct genre buckets
- * target   — distinct sites required to unlock.
+ * Fields:
+ *   id       — stable slug (also the persistence key — never rename)
+ *   title    — display name (Italian)
+ *   icon     — the trophy's "art" (emoji glyph; swap for an image ref later
+ *              by adding e.g. `art: '/trophies/centurione.webp'` — the room
+ *              prefers `art` when present)
+ *   description — earned-state copy
+ *   rarity   — 'common' | 'rare' | 'legendary' (drives the aged-gold styling)
+ *   bucket   — progress counter the trophy reads from. Buckets are derived
+ *              from a fact's `genre` (see wikidata-radar.js classifier) plus
+ *              an era split for war sites:
+ *                war-ancient  — war facts with year < 1900 or no year
+ *                war-modern   — war facts with year ≥ 1900
+ *                biography / love / folklore — direct genre buckets
+ *   target   — distinct sites required to unlock.
+ *
+ * SEAM (future trophy kinds): every entry today is implicitly
+ * `kind: 'collection'` (distinct-Q-id counting). Streak or weekly-objective
+ * trophies would add a `kind` field and their own tally source in
+ * recordDiscoveries — the room renders from getTrophyBoard() regardless.
  */
 export const TROPHIES = [
   {
@@ -36,6 +51,7 @@ export const TROPHIES = [
     title: 'Il Centurione',
     icon: '🏛️',
     description: 'Hai scoperto 3 siti distinti di battaglie e strutture militari antiche.',
+    rarity: 'rare',
     bucket: 'war-ancient',
     target: 3,
   },
@@ -44,6 +60,7 @@ export const TROPHIES = [
     title: 'Cronista della Grande Guerra',
     icon: '🎖️',
     description: 'Hai sbloccato 3 zone di conflitti moderni.',
+    rarity: 'rare',
     bucket: 'war-modern',
     target: 3,
   },
@@ -52,6 +69,7 @@ export const TROPHIES = [
     title: 'Custode del Folklore',
     icon: '🌙',
     description: 'Hai scansionato 3 aree legate a miti e leggende popolari.',
+    rarity: 'legendary',
     bucket: 'folklore',
     target: 3,
   },
@@ -60,6 +78,7 @@ export const TROPHIES = [
     title: 'Il Biografo Errante',
     icon: '🖋️',
     description: 'Hai visitato 3 dimore storiche o luoghi di vite illustri.',
+    rarity: 'common',
     bucket: 'biography',
     target: 3,
   },
@@ -68,6 +87,7 @@ export const TROPHIES = [
     title: 'Cuore Antico',
     icon: '💞',
     description: 'Hai riscoperto 3 luoghi di amori e alleanze dinastiche.',
+    rarity: 'legendary',
     bucket: 'love',
     target: 3,
   },
@@ -175,6 +195,11 @@ class AchievementManager {
       const ids = (this._state.buckets[bucket] ||= []);
       if (!ids.includes(fact.qid)) {
         ids.push(fact.qid);
+        // Cap each bucket: once a trophy is unlocked there's no need to track
+        // more Q-ids than the target + a small headroom for the progress display.
+        const trophy = TROPHIES.find((t) => t.bucket === bucket);
+        const cap = trophy ? trophy.target + 10 : 50;
+        if (ids.length > cap) ids.splice(0, ids.length - cap);
         changed = true;
       }
     }

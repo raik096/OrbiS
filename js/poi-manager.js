@@ -55,7 +55,7 @@ class POIManager {
     this.listeners = [];
     // aiModelReady is now driven by the shared aiWorkerBus singleton.
     // POIManager no longer owns its own Worker — this eliminates the
-    // duplicate mt5-small download that previously occurred.
+    // duplicate model download that previously occurred.
     this.aiModelReady = false;
   }
 
@@ -243,7 +243,7 @@ class POIManager {
 
   /**
    * Summarize text using the shared AI worker bus.
-   * The bus resolves requests via the singleton mt5-small worker.
+   * The bus resolves requests via the singleton Qwen2.5 worker.
    * On Android OOM it automatically uses the template fallback.
    * @param {string} text
    * @param {Function} [onProgress]
@@ -365,7 +365,7 @@ class POIManager {
       .join(' e ');
 
     const closest = pois[0]; // POIs are already sorted by distance
-    
+
     let text = `Nel raggio di ${radius} metri intorno a te ci sono ${total} punti di interesse storico o culturale. `;
     if (topCategories) {
       text += `La zona è caratterizzata principalmente da ${topCategories}. `;
@@ -374,7 +374,7 @@ class POIManager {
       const dist = Geolocation.formatDistance(closest.distance);
       text += `Il luogo più vicino a te è ${closest.name} (a ${dist}).`;
     }
-    
+
     summary.algorithmicSummary = text;
 
     // 2. Fetch City context

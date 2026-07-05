@@ -12,6 +12,7 @@
  */
 
 const WIKIDATA_ENDPOINT = 'https://query.wikidata.org/sparql';
+const FETCH_TIMEOUT_MS = 12000; // 12 s — guards against 4G dead zones
 
 class HistoryRetriever {
   /**
@@ -200,7 +201,14 @@ class HistoryRetriever {
       origin:      '*',
     });
 
-    const res = await fetch(`${this.wikiApi}?${params}`);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(`${this.wikiApi}?${params}`, { signal: controller.signal });
+    } finally {
+      clearTimeout(timeoutId);
+    }
     if (!res.ok) throw new Error(`Wikipedia geosearch HTTP ${res.status}`);
     const data = await res.json();
     return data.query?.geosearch ?? [];
@@ -223,7 +231,14 @@ class HistoryRetriever {
       origin:      '*',
     });
 
-    const res = await fetch(`${this.wikiApi}?${params}`);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(`${this.wikiApi}?${params}`, { signal: controller.signal });
+    } finally {
+      clearTimeout(timeoutId);
+    }
     if (!res.ok) throw new Error(`Wikipedia extracts HTTP ${res.status}`);
     const data = await res.json();
 
@@ -281,12 +296,20 @@ class HistoryRetriever {
 
   async _sparqlFetch(sparql) {
     const url = `${WIKIDATA_ENDPOINT}?query=${encodeURIComponent(sparql)}&format=json`;
-    const res = await fetch(url, {
-      headers: {
-        Accept:       'application/sparql-results+json',
-        'User-Agent': 'OrbiS-HistoryRetriever/1.0',
-      },
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          Accept:       'application/sparql-results+json',
+          'User-Agent': 'OrbiS-HistoryRetriever/1.0',
+        },
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
     if (!res.ok) throw new Error(`Wikidata SPARQL HTTP ${res.status}`);
     return res.json();
   }

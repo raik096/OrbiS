@@ -7,6 +7,21 @@ import Icons from '../icons.js';
 import { CATEGORY_LABELS, CATEGORY_COLORS } from '../poi-manager.js';
 import Geolocation from '../geolocation.js';
 
+/**
+ * Guard against javascript: and other unsafe protocols injected via OSM tags.
+ * Only http: and https: are considered safe for external links.
+ * @param {string} url
+ * @returns {boolean}
+ */
+function _isSafeUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch (_) {
+    return false;
+  }
+}
+
 class DetailPanel {
   constructor() {
     this.element = document.getElementById('detail-panel');
@@ -242,7 +257,7 @@ class DetailPanel {
       `;
     }
 
-    if (poi.website) {
+    if (poi.website && _isSafeUrl(poi.website)) {
       sourcesHTML += `
         <a href="${poi.website}" target="_blank" rel="noopener noreferrer" class="detail-wiki-link" style="margin-top: 8px; border-color: var(--color-accent); background: var(--color-accent-subtle);">
           ${Icons.externalLink}

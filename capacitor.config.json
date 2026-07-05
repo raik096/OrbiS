@@ -13,7 +13,7 @@
     "allowMixedContent": false,
     "backgroundColor": "#0f0f1a",
     "captureInput": true,
-    "webContentsDebuggingEnabled": true
+    "webContentsDebuggingEnabled": false
   },
   "plugins": {
     "Geolocation": {

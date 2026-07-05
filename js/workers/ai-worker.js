@@ -1,76 +1,49 @@
 /**
- * OrbiS AI summarization worker — @xenova/transformers v2.17.2
+ * OrbiS AI narration worker — @huggingface/transformers v4 + Qwen2.5-0.5B-Instruct
  *
- * Vite ES-module worker compatibility notes
- * ─────────────────────────────────────────
- * @xenova/transformers wraps onnxruntime-web (ORT) 1.14.0, which ships ONLY a
- * webpack-UMD browser build — no ESM. Two things must hold or this worker
- * dies at import time / first inference:
+ * Runtime contract (all verified, do not regress):
+ *   - transformers v4 imports `onnxruntime-web/webgpu` as real ESM — the v2-era
+ *     UMD-interop crash ("registerBackend … undefined") cannot recur, but the
+ *     worker MUST still be a `type: 'module'` worker bundled by Vite.
+ *   - WASM stays SELF-HOSTED: transformers v4 defaults wasmPaths to a jsdelivr
+ *     CDN (blocked by CSP, unreachable offline). We override with the asyncify
+ *     pair in /ort/, served by the ortAssetsPlugin in vite.config.js straight
+ *     from the installed onnxruntime-web — the binaries can't drift from the JS.
+ *   - device: 'wasm' is forced. WebGPU inside an Android WebView is
+ *     unreliable; deterministic WASM-SIMD beats a flaky maybe-GPU. All 1.26
+ *     builds are SIMD — there is no scalar fallback to accidentally land on
+ *     (the old `simd: false` flag no longer exists and must not be recreated).
+ *   - numThreads: multi-threading requires crossOriginIsolated (COOP/COEP),
+ *     which the Capacitor WebView doesn't provide → explicit 1, no warnings.
  *
- *   1. vite.config.js MUST pre-bundle the nested dep:
- *        optimizeDeps.include: ['@xenova/transformers > onnxruntime-web']
- *      Without it (parent excluded from optimization), the UMD is served raw
- *      in the ES-module worker, its internal require returns undefined, and
- *      module evaluation crashes with:
- *        TypeError: … 'registerBackend' … undefined
- *
- *   2. The ORT .wasm binaries are SELF-HOSTED under public/ort/ and
- *      env.backends.onnx.wasm.wasmPaths points there (set below, deferred).
- *      transformers' default is a jsdelivr CDN URL — blocked by CSP and
- *      unreachable offline in the WebView.
- *
- * The version pair is pinned: @xenova/transformers 2.17.2 declares
- * onnxruntime-web 1.14.0, enforced as a singleton via package.json
- * "overrides" so future installs can't introduce a second copy.
+ * Message protocol:
+ *   in : { type: 'summarize', id, text, system? }
+ *   out: { type: 'progress'|'model_ready'|'model_oom'|'model_error'|'result'|'error', ... }
+ *   'result' carries perf: { generationMs, peakHeapMB } for telemetry.
  */
 
-import { env, pipeline } from '@xenova/transformers';
+import { env, pipeline, InterruptableStoppingCriteria } from '@huggingface/transformers';
+import { NARRATION_MODEL } from '../narration-prompts.js';
 
 // ---------------------------------------------------------------------------
-// Step 1 — Top-level env flags (SAFE at module evaluation time)
+// Environment — configured at module top level, BEFORE any pipeline() call.
 // ---------------------------------------------------------------------------
 
-env.allowLocalModels    = false;
-env.useBrowserCache     = true;    // Uses Cache API, not localStorage → Android safe
+env.allowLocalModels = false;
+env.useBrowserCache  = true;   // Cache API → model downloads once per device
 
-// ---------------------------------------------------------------------------
-// Step 2 — Lazy backend configuration (deferred until right before pipeline())
-//
-// Called synchronously at the START of getSummarizer(), before any await.
-// By that point ORT's module initializer has run and env.backends is populated.
-// ---------------------------------------------------------------------------
-
-function _configureOrtBackends() {
-  try {
-    const wasm = env.backends?.onnx?.wasm;
-    if (!wasm) return; // ORT not yet ready — will be called again next attempt
-
-    // wasmPaths: SELF-HOSTED  ← critical for the Capacitor WebView.
-    // transformers.js defaults this to https://cdn.jsdelivr.net/... which is
-    // (a) not in our CSP connect-src and (b) unreachable offline / in flaky
-    // 4G. The binaries live in public/ort/ (ort-wasm.wasm + ort-wasm-simd.wasm,
-    // pinned to onnxruntime-web 1.14.0 via package.json overrides) and Vite
-    // copies them to the app root, so this root-relative prefix resolves in
-    // dev (http://localhost:*/ort/) and native (https://localhost/ort/) alike.
-    wasm.wasmPaths  = '/ort/';
-
-    // proxy: false — inside a worker ORT must not spawn its own
-    // SharedArrayBuffer proxy worker; run inference on this thread.
-    wasm.proxy      = false;
-
-    // numThreads: 1  — single thread is both safer and equally fast for small
-    // models on mobile. Multiple threads mean more WASM heap → higher OOM risk.
-    wasm.numThreads = 1;
-
-    // simd: false  — disables SIMD auto-detection. Some older Android WebViews
-    // report SIMD support but crash when SIMD code actually executes. Disabling
-    // it picks the scalar WASM path (ort-wasm.wasm) which is universally
-    // supported; ort-wasm-simd.wasm is shipped too in case defaults ever apply.
-    wasm.simd       = false;
-
-  } catch (_) {
-    // Non-fatal: if backends is still not ready, ORT will use its own defaults.
-    // The wasmPaths/proxy settings are the important ones.
+{
+  const wasm = env.backends?.onnx?.wasm;
+  if (wasm) {
+    // Self-hosted runtime (see header). Object form pins BOTH the .mjs loader
+    // and the .wasm binary — a string prefix would let ort pick a variant we
+    // don't ship.
+    wasm.wasmPaths = {
+      mjs:  '/ort/ort-wasm-simd-threaded.asyncify.mjs',
+      wasm: '/ort/ort-wasm-simd-threaded.asyncify.wasm',
+    };
+    wasm.numThreads = 1;     // no SharedArrayBuffer without crossOriginIsolated
+    wasm.proxy      = false; // we already ARE a worker
   }
 }
 
@@ -78,53 +51,32 @@ function _configureOrtBackends() {
 // Model configuration
 // ---------------------------------------------------------------------------
 
-const TASK     = 'summarization';
-const MODEL_ID = 'Xenova/mt5-small';
+// Model id, dtype and generation envelope come from THE seam
+// (js/narration-prompts.js) — a fine-tuned narrator drops in there.
+const TASK     = 'text-generation';
+const MODEL_ID = NARRATION_MODEL.id;
+const PIPELINE_OPTIONS   = { dtype: NARRATION_MODEL.dtype, device: NARRATION_MODEL.device };
+const GENERATION_OPTIONS = NARRATION_MODEL.generation;
 
-/**
- * quantized: true  → loads the int8-quantized ONNX model variant.
- * Peak RAM: ~75 MB vs ~290 MB for the default fp32 model.
- * This is the correct v2.x quantization API (v3 uses dtype:'q8').
- */
-const PIPELINE_OPTIONS = {
-  quantized: true,
-};
-
-/**
- * Generation options tuned for mt5-small Italian output.
- *
- * max_new_tokens: 80    — enough for 2-3 Italian sentences
- * min_new_tokens: 20    — avoids degenerate one-word outputs
- * no_repeat_ngram_size: 4  — mt5 is prone to phrase repetition; 4-gram penalty fixes it
- * early_stopping: true  — stop at first EOS; prevents padding artifacts
- * num_beams: 2          — light beam search for coherence without killing mobile perf
- */
-const SUMMARY_OPTIONS = {
-  max_new_tokens       : 80,
-  min_new_tokens       : 20,
-  no_repeat_ngram_size : 4,
-  early_stopping       : true,
-  num_beams            : 2,
-};
+/** Default persona when the caller sends plain text (POI popups). */
+const DEFAULT_SYSTEM =
+  'Sei una guida turistica italiana. Riassumi in italiano, in 2-3 frasi, il testo fornito. ' +
+  'Usa solo le informazioni fornite. Non inventare dettagli.';
 
 // ---------------------------------------------------------------------------
 // Pipeline singleton
 // ---------------------------------------------------------------------------
 
-let summarizerPromise = null;
+let generatorPromise = null;
 
 function emit(type, payload = {}) {
   self.postMessage({ type, ...payload });
 }
 
-function getSummarizer() {
-  if (summarizerPromise) return summarizerPromise;
+function getGenerator() {
+  if (generatorPromise) return generatorPromise;
 
-  // Step 2 fires here — synchronously, before any await / pipeline() call.
-  // ORT's module initializer has had time to run by now.
-  _configureOrtBackends();
-
-  summarizerPromise = pipeline(TASK, MODEL_ID, {
+  generatorPromise = pipeline(TASK, MODEL_ID, {
     ...PIPELINE_OPTIONS,
     progress_callback: (event) => {
       emit('progress', {
@@ -135,18 +87,18 @@ function getSummarizer() {
       });
     },
   })
-    .then((summarizer) => {
+    .then((generator) => {
       emit('model_ready', { model: MODEL_ID });
-      return summarizer;
+      return generator;
     })
     .catch((error) => {
-      summarizerPromise = null; // allow retry on next request
+      generatorPromise = null; // allow retry on next request
 
-      const msg   = error?.message || '';
+      const msg = (error?.message || '').toLowerCase();
       const isOOM =
-        msg.toLowerCase().includes('out of memory') ||
-        msg.toLowerCase().includes('webassembly')   ||
-        msg.toLowerCase().includes('memory')        ||
+        msg.includes('out of memory') ||
+        msg.includes('allocation failed') ||
+        msg.includes('memory') ||
         error instanceof RangeError;
 
       if (isOOM) {
@@ -163,35 +115,68 @@ function getSummarizer() {
       throw error;
     });
 
-  return summarizerPromise;
+  return generatorPromise;
 }
 
 // ---------------------------------------------------------------------------
-// Message handler
+// Output quality gate
 // ---------------------------------------------------------------------------
-
-function normalizeText(text) {
-  return String(text || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 2048); // mt5-small practical token cap
-}
 
 /**
- * Reject degenerate generations: sentinel tokens, too short, or mostly
+ * Reject degenerate generations: chat-control tokens, too short, or mostly
  * non-letter noise. Anything failing this is worse than the template.
  * @param {string} summary
  * @returns {boolean}
  */
 function _isUsableSummary(summary) {
   if (!summary || summary.length < 30) return false;
-  if (summary.includes('<extra_id')) return false;
+  if (/<\|.*?\|>|<extra_id|<think>/.test(summary)) return false;
   const letters = (summary.match(/\p{L}/gu) || []).length;
   return letters / summary.length > 0.6;
 }
 
+function normalizeText(text) {
+  return String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 4000); // well inside Qwen2.5's context; keeps prompts cheap
+}
+
+// ---------------------------------------------------------------------------
+// Message handler
+// ---------------------------------------------------------------------------
+
+/** In-flight request state for cooperative aborts. */
+let _current = { id: null, criteria: null, aborted: false };
+
 self.addEventListener('message', async (event) => {
-  const { id, text, type } = event.data || {};
+  const { id, text, system, type } = event.data || {};
+
+  // Cooperative abort: interrupts the CURRENT generation between tokens.
+  // (ORT can't be killed mid-op; InterruptableStoppingCriteria stops at the
+  // next token boundary — good enough, tokens are ~1s on mobile.)
+  if (type === 'abort') {
+    if (_current.id === id && _current.criteria) {
+      _current.aborted = true;
+      _current.criteria.interrupt();
+    }
+    return;
+  }
+
+  // Model preload without a generation — drives the welcome-screen download.
+  if (type === 'preload') {
+    try { await getGenerator(); } catch (_) { /* model_error already emitted */ }
+    return;
+  }
+
+  // Dev-only hook: lets tests exercise the uncaught-crash → template-fallback
+  // path on demand (an async throw escapes this handler and fires the Worker
+  // 'error' event, exactly like a real module/runtime crash). Inert in
+  // production: nothing ever sends this message.
+  if (type === '__dev_crash') {
+    setTimeout(() => { throw new Error('Simulated worker crash (dev hook)'); });
+    return;
+  }
 
   if (type !== 'summarize') return;
 
@@ -202,28 +187,58 @@ self.addEventListener('message', async (event) => {
   }
 
   try {
-    const summarizer = await getSummarizer();
+    const generator = await getGenerator();
 
-    // Radar-manager.js already prepends an Italian persona instruction
-    // ("Sei una guida…", "Sei un cronista…", "Sei un cantastorie…", etc.).
-    // Legacy POI popup calls send plain text → add the generic prefix.
-    const input = /^Sei un/.test(rawText) || rawText.startsWith('summarize:')
-      ? rawText
-      : `summarize: ${rawText}`;
+    const messages = [
+      { role: 'system', content: system || DEFAULT_SYSTEM },
+      { role: 'user',   content: rawText },
+    ];
 
-    const output  = await summarizer(input, SUMMARY_OPTIONS);
-    const summary = output?.[0]?.summary_text?.trim() || '';
+    _current = { id, criteria: new InterruptableStoppingCriteria(), aborted: false };
 
-    // Degenerate-output gate: raw mt5 checkpoints can emit span-corruption
-    // sentinels ("<extra_id_0>") or near-empty strings instead of prose.
-    // Treat that as a failure — the bus resolves it with the template
-    // narrative, which is always better than model garbage on screen.
+    const t0 = performance.now();
+    const output = await generator(messages, {
+      ...GENERATION_OPTIONS,
+      stopping_criteria: _current.criteria,
+    });
+    const generationMs = Math.round(performance.now() - t0);
+
+    if (_current.aborted) {
+      emit('aborted', { id });
+      return;
+    }
+
+    // With return_full_text:false the pipeline returns just the assistant
+    // turn; depending on version it's a string or a {role, content} message.
+    const gen = output?.[0]?.generated_text;
+    let summary = (typeof gen === 'string' ? gen : gen?.at?.(-1)?.content ?? gen?.content ?? '')
+      .trim();
+
+    // Trim to the last COMPLETE sentence: hitting max_new_tokens mid-clause
+    // ("…funzionando come") reads broken; a clean full stop reads finished.
+    const lastStop = Math.max(
+      summary.lastIndexOf('.'), summary.lastIndexOf('!'), summary.lastIndexOf('?'));
+    if (lastStop > summary.length * 0.4) {
+      summary = summary.slice(0, lastStop + 1);
+    }
+
     if (!_isUsableSummary(summary)) {
       emit('error', { id, message: `Degenerate model output (${summary.slice(0, 40)}…)` });
       return;
     }
 
-    emit('result', { id, summary });
+    emit('result', {
+      id,
+      summary,
+      perf: {
+        generationMs,
+        // usedJSHeapSize includes the WASM heap in Chromium — good enough
+        // for a peak-pressure signal on the devices we care about.
+        peakHeapMB: performance.memory
+          ? Math.round(performance.memory.usedJSHeapSize / 1048576)
+          : null,
+      },
+    });
 
   } catch (error) {
     emit('error', {

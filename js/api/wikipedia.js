@@ -39,6 +39,7 @@ class WikipediaAPI {
 
     try {
       const response = await fetch(`${this.baseUrl}?${params}`);
+      if (!response.ok) throw new Error(`Wikipedia HTTP ${response.status}`);
       const data = await response.json();
 
       if (!data.query || !data.query.pages) {
@@ -94,6 +95,7 @@ class WikipediaAPI {
 
     try {
       const response = await fetch(`${this.baseUrl}?${params}`);
+      if (!response.ok) throw new Error(`Wikipedia HTTP ${response.status}`);
       const data = await response.json();
 
       if (!data.query || !data.query.pages) {
@@ -144,6 +146,7 @@ class WikipediaAPI {
 
     try {
       const response = await fetch(`${this.baseUrl}?${params}`);
+      if (!response.ok) throw new Error(`Wikipedia HTTP ${response.status}`);
       const data = await response.json();
 
       if (!data.query?.pages) return '';
@@ -184,6 +187,7 @@ class WikipediaAPI {
 
     try {
       const response = await fetch(`${this.baseUrl}?${params}`);
+      if (!response.ok) throw new Error(`Wikipedia HTTP ${response.status}`);
       const data = await response.json();
 
       if (!data.query?.pages) {

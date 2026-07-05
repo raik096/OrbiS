@@ -16,14 +16,7 @@
  *   error     — unexpected failure
  */
 
-/** Display labels for the dominant narrative genre (see radar-manager.js). */
-const GENRE_LABELS = {
-  war:       { icon: '⚔️', label: 'Cronaca di guerra' },
-  biography: { icon: '🖋️', label: 'Vite illustri' },
-  love:      { icon: '💞', label: 'Amori e dinastie' },
-  folklore:  { icon: '🌙', label: 'Miti e leggende' },
-  heritage:  { icon: '🏛️', label: 'Patrimonio storico' },
-};
+import { GENRE_LABELS } from '../genre-labels.js';
 
 class RadarPanel {
   constructor() {
@@ -120,6 +113,12 @@ class RadarPanel {
     this._clearDismissTimer();
     const entityCount = facts.length;
     const genreInfo = GENRE_LABELS[genre] || GENRE_LABELS.heritage;
+    // Remember whose text the headline is, so live swaps only upgrade the
+    // same place (or claim the headline when it was a bare description).
+    const headlineFact = facts.find((f) => f.narration === summary);
+    this._headlineQid = headlineFact && headlineFact.narrationSource !== 'wikidata'
+      ? headlineFact.qid
+      : null;
 
     const chipsHTML = facts
       .slice(0, 6) // show max 6 chips to avoid overflow
@@ -158,6 +157,26 @@ class RadarPanel {
     }
 
     this._show();
+  }
+
+  /**
+   * Live-swap the narrative when a generated narration becomes ready for a
+   * place in the current reveal (description-first rule: the panel never
+   * waited for this — it upgrades in place).
+   * @param {string} qid
+   * @param {string} text
+   */
+  updateNarration(qid, text) {
+    if (!this.element?.classList.contains('is-visible')) return;
+    const narrative = this.element.querySelector('.radar-result-narrative p');
+    if (!narrative) return;
+    // Upgrade the headline only if the panel is showing this place's text
+    // implicitly (first render tracked via data attribute) — otherwise leave
+    // the current curated headline alone; chips tooltips update regardless.
+    if (this._headlineQid && this._headlineQid !== qid) return;
+    narrative.classList.add('radar-narrative-swap');
+    narrative.textContent = text;
+    this._headlineQid = qid;
   }
 
   /**

@@ -80,6 +80,10 @@ class MapView {
 
     // visualViewport resize: debounced, fires on address bar show/hide and keyboard
     if (window.visualViewport) {
+      // Remove any previous listener first to prevent duplicates on re-init
+      if (this._vpResizeHandler) {
+        window.visualViewport.removeEventListener('resize', this._vpResizeHandler);
+      }
       let _vpResizeTimer = null;
       this._vpResizeHandler = () => {
         clearTimeout(_vpResizeTimer);
@@ -517,22 +521,22 @@ class MapView {
 
     // Dashed perimeter ring.
     this._scanCircle = L.circle([lat, lon], {
-      radius:      radiusKm * 1000,
-      color:       '#f5a623',
-      fillColor:   '#f5a623',
+      radius: radiusKm * 1000,
+      color: '#f5a623',
+      fillColor: '#f5a623',
       fillOpacity: 0.05,
-      weight:      2,
-      opacity:     0.65,
-      dashArray:   '10 7',
-      className:   'history-scan-circle',
+      weight: 2,
+      opacity: 0.65,
+      dashArray: '10 7',
+      className: 'history-scan-circle',
     }).addTo(this.map);
 
     // Pulsing origin marker.
     this._scanOrigin = L.marker([lat, lon], {
       icon: L.divIcon({
-        className:  '',
-        html:       '<div class="history-scan-origin"><div class="history-scan-pulse"></div><div class="history-scan-dot"></div></div>',
-        iconSize:   [24, 24],
+        className: '',
+        html: '<div class="history-scan-origin"><div class="history-scan-pulse"></div><div class="history-scan-dot"></div></div>',
+        iconSize: [24, 24],
         iconAnchor: [12, 12],
       }),
       interactive: false,
@@ -545,8 +549,8 @@ class MapView {
 
   /** Remove the scan circle and origin marker. */
   clearHistoryScanCircle() {
-    if (this._scanCircle)  { this.map.removeLayer(this._scanCircle);  this._scanCircle  = null; }
-    if (this._scanOrigin)  { this.map.removeLayer(this._scanOrigin);  this._scanOrigin  = null; }
+    if (this._scanCircle) { this.map.removeLayer(this._scanCircle); this._scanCircle = null; }
+    if (this._scanOrigin) { this.map.removeLayer(this._scanOrigin); this._scanOrigin = null; }
   }
 
   // =========================================================================
@@ -573,13 +577,13 @@ class MapView {
     }
 
     this._radarRing = L.circle([lat, lng], {
-      radius:      radiusM,
-      color:       '#00e5cc',
-      fillColor:   '#00e5cc',
+      radius: radiusM,
+      color: '#00e5cc',
+      fillColor: '#00e5cc',
       fillOpacity: 0.03,
-      weight:      1.5,
-      opacity:     0.5,
-      className:   'radar-ring',
+      weight: 1.5,
+      opacity: 0.5,
+      className: 'radar-ring',
     }).addTo(this.map);
   }
 

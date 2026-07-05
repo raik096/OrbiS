@@ -28,6 +28,13 @@ const NS = 'orbis:';
 /** In-memory mirror — last-resort backend and safety net for failed writes. */
 const _memory = new Map();
 
+/**
+ * Maximum number of entries kept in the in-memory mirror. When exceeded the
+ * oldest entry (insertion order) is evicted. 500 entries × ~1 KB each ≈ 500 KB
+ * — large enough to cover any session without unbounded growth.
+ */
+const MAX_MEMORY_ENTRIES = 500;
+
 /** Set to true once a localStorage write fails verification. */
 let _localStorageBroken = false;
 
@@ -127,6 +134,11 @@ const storage = {
     // Session-consistent mirror, updated unconditionally.
     _memory.set(nsKey, serialized);
 
+    // Evict the oldest entry when the mirror exceeds its cap so a long
+    // session doesn't accumulate hundreds of stale cache blobs.
+    if (_memory.size > MAX_MEMORY_ENTRIES) {
+      _memory.delete(_memory.keys().next().value);
+    }
     let durable = false;
 
     const prefs = _capacitorPreferences();

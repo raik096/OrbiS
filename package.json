@@ -2,7 +2,7 @@
   "name": "orbis",
   "version": "1.0.0",
   "private": true,
-  "description": "OrbiS — La storia intorno a te. Geolocalised historical guide.",
+  "description": "OrbiS \u2014 La storia intorno a te. Geolocalised historical guide.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -12,7 +12,8 @@
     "cap:sync": "npm run build && npx cap sync android",
     "sync": "npm run cap:sync",
     "android": "npm run cap:sync && npx cap open android",
-    "android:run": "npm run cap:sync && npx cap run android"
+    "android:run": "npm run cap:sync && npx cap run android",
+    "narrations": "node tools/generate-narrations/generate.mjs"
   },
   "dependencies": {
     "@capacitor-community/background-geolocation": "^1.2.26",
@@ -28,5 +29,6 @@
   },
   "overrides": {
     "onnxruntime-web": "1.26.0-dev.20260416-b7804b056c"
-  }
+  },
+  "type": "module"
 }

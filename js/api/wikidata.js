@@ -45,16 +45,28 @@ class WikidataAPI {
     `;
 
     try {
-      const response = await fetch(
-        `${this.endpointUrl}?query=${encodeURIComponent(sparql)}`,
-        {
-          headers: {
-            Accept: 'application/sparql-results+json',
-            'User-Agent': 'OrbiS-TouristGuide/1.0',
-          },
-        }
-      );
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      let response;
+      try {
+        response = await fetch(
+          `${this.endpointUrl}?query=${encodeURIComponent(sparql)}`,
+          {
+            signal: controller.signal,
+            headers: {
+              Accept: 'application/sparql-results+json',
+              'User-Agent': 'OrbiS-TouristGuide/1.0',
+            },
+          }
+        );
+      } finally {
+        clearTimeout(timeoutId);
+      }
 
+      if (response.status === 429 || response.status === 503) {
+        console.warn(`[WikidataAPI] Rate limited (HTTP ${response.status}) — returning empty`);
+        return [];
+      }
       if (!response.ok) {
         throw new Error(`Wikidata SPARQL error: ${response.status}`);
       }

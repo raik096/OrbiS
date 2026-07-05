@@ -2,19 +2,24 @@
  * OrbiS — Radar Manager
  *
  * Orchestrates the Passive Historical Radar loop:
- *   GPS update → distance gate → Wikidata SPARQL → AI summarization → UI callback
+ *   GPS update → distance gate → Wikidata SPARQL → narration LOOKUP → UI
+ *
+ * Narrations are NOT generated on the device. They are pre-written offline
+ * (tools/generate-narrations/) and shipped as static packs keyed by Wikidata
+ * Q-id (public/narrations/). At runtime each discovered place cascades:
+ *   pack narration → raw Wikidata description → generic area template.
+ * The reveal is therefore instant and fully offline.
  *
  * Design goals:
  *   - Zero battery waste: only scans when the user moves ≥ MOVE_THRESHOLD_M metres
  *   - Zero API spam: AbortController cancels any in-flight SPARQL on new scan
  *   - Resilient: back-off is handled inside wikidata-radar.js; RadarManager only
  *     reacts to final success/failure
- *   - Stateless AI coupling: uses AIWorkerBus singleton, radar IDs are prefixed
- *     'radar-' to avoid collision with poi-manager request IDs
  */
 
 import { fetchGhostsOfHistory } from './api/wikidata-radar.js';
-import aiWorkerBus from './ai-worker-bus.js';
+import narrationPack from './narration-pack.js';
+import narrationEngine from './narration-engine.js';
 import Geolocation from './geolocation.js';
 import achievementManager from './achievement-manager.js';
 import profileManager from './profile-manager.js';
@@ -30,58 +35,16 @@ const MOVE_THRESHOLD_M = 100;
  */
 const DEFAULT_RADAR_RADIUS_KM = 1;
 
-/** Minimum number of Wikidata results to bother calling the AI. */
-const MIN_FACTS_FOR_AI = 2;
+/** Minimum number of Wikidata results to count as a discovery. */
+const MIN_FACTS_FOR_REVEAL = 2;
 
 /**
- * Maximum characters for the formatted AI prompt.
- * mt5-small handles ~2048 tokens; this char cap gives us comfortable headroom.
- */
-const AI_INPUT_MAX_CHARS = 1900;
-
-/**
- * Narrative personas by dominant genre (Pillar B).
- *
- * The system instruction sent to the local model changes voice depending on
- * what kind of history dominates the scanned area. Each persona is one dense
- * Italian sentence: long premises eat into the fact budget of a small model
- * and dilute instruction-following.
- */
-const GENRE_PERSONAS = {
-  war: [
-    'Sei un cronista epico di battaglie.',
-    'Scrivi un breve paragrafo drammatico in italiano (2-3 frasi) su strategie,',
-    'schieramenti e impatto geopolitico degli eventi bellici di questa zona.',
-  ],
-  biography: [
-    'Sei un biografo intimo e umano.',
-    'Scrivi un breve paragrafo in italiano (2-3 frasi), in stile cronaca personale,',
-    'sulle vite, le lotte interiori e l\'eredità lasciata su questo suolo.',
-  ],
-  love: [
-    'Sei un narratore romantico e lirico.',
-    'Scrivi un breve paragrafo in italiano (2-3 frasi) su amori storici,',
-    'alleanze dinastiche, tragedie e intrighi di corte di questa zona.',
-  ],
-  folklore: [
-    'Sei un cantastorie mistico e misterioso.',
-    'Scrivi un breve paragrafo evocativo in italiano (2-3 frasi) attingendo',
-    'alle tradizioni popolari e alle antiche leggende di questa zona.',
-  ],
-  heritage: [
-    'Sei una guida turistica italiana.',
-    'Scrivi un breve paragrafo storico in italiano (2-3 frasi) che riassuma',
-    'i seguenti luoghi ed eventi storici trovati in questa zona.',
-  ],
-};
-
-/**
- * Determine the dominant narrative genre of a scanned area.
- * 'heritage' is the generic bucket — a specific genre wins whenever at least
- * two of its sites are present, otherwise the area reads as generic heritage.
+ * Determine the dominant narrative genre of a scanned area (drives the panel
+ * badge and the trophy notification copy). 'heritage' is the generic bucket —
+ * a specific genre wins whenever at least two of its sites are present.
  *
  * @param {Array<{genre?: string}>} facts
- * @returns {string} key into GENRE_PERSONAS
+ * @returns {string}
  */
 function dominantGenre(facts) {
   const counts = {};
@@ -91,7 +54,7 @@ function dominantGenre(facts) {
   }
 
   let best = 'heritage';
-  let bestCount = 1; // require ≥ 2 specific-genre sites to switch persona
+  let bestCount = 1; // require ≥ 2 specific-genre sites to switch genre
   for (const [genre, count] of Object.entries(counts)) {
     if (count > bestCount) {
       best = genre;
@@ -101,20 +64,19 @@ function dominantGenre(facts) {
   return best;
 }
 
-/** Genre-toned openers for the template narrative (AI-less fallback). */
+/** Genre-toned openers for the template narrative (last-resort fallback). */
 const GENRE_TEMPLATE_INTROS = {
-  war:       'Su questo suolo risuonò il fragore delle armi',
+  war: 'Su questo suolo risuonò il fragore delle armi',
   biography: 'Queste strade custodiscono vite illustri',
-  love:      'Questi luoghi hanno visto intrecciarsi amori e destini',
-  folklore:  'Qui la storia sfuma nella leggenda',
-  heritage:  'Quest\'area custodisce un ricco patrimonio storico',
+  love: 'Questi luoghi hanno visto intrecciarsi amori e destini',
+  folklore: 'Qui la storia sfuma nella leggenda',
+  heritage: 'Quest\'area custodisce un ricco patrimonio storico',
 };
 
 /**
- * Deterministic Italian narrative built directly from the facts — used
- * whenever the AI worker fails for any reason. Unlike the bus-level template
- * (which re-parses the prompt string), this has the structured facts in hand,
- * so it can name places with years and keep the genre's tone.
+ * Deterministic Italian narrative built directly from the facts — the final
+ * step of the narration cascade, used when neither the pack nor Wikidata
+ * descriptions offer any text for the discovered places.
  *
  * @param {Array<{name:string, year:string|null}>} facts
  * @param {string} genre
@@ -128,60 +90,6 @@ function templateNarrative(facts, genre) {
     .join(', ');
   const more = facts.length > 3 ? ` e altri ${facts.length - 3} luoghi` : '';
   return `${intro}: ${named}${more}. Tocca un luogo per scoprirne la storia.`;
-}
-
-/**
- * Build the Italian-formatted prompt sent to the mt5-small worker.
- *
- * Structure:
- *   [Genre persona instruction in Italian]
- *   Luogo: <name>, Anno: <year|sconosciuto>, Fatto: <description|nessuna descrizione>
- *   Luogo: ...
- *
- * Why structured key-value instead of a blob of prose?
- *   Small browser models hallucinate on free-form text because they try to
- *   "complete" it. A rigid key-value list leaves no ambiguity: the model
- *   sees clearly labelled atomic facts and generates a summary rather than
- *   inventing connective narrative from scratch.
- *
- * @param {Array<{name:string, description:string, year:string|null}>} facts
- * @param {string} [genre='heritage'] - dominant genre key (see GENRE_PERSONAS)
- * @returns {string} Full prompt string ready for the AI worker
- */
-function buildAIInput(facts, genre = 'heritage') {
-  // --- System instruction ---
-  // Persona chosen by dominant genre; prepended in Italian so mt5-small
-  // activates its Italian generation pathway. The anti-hallucination clause
-  // is shared by all personas.
-  const SYSTEM = [
-    ...(GENRE_PERSONAS[genre] || GENRE_PERSONAS.heritage),
-    'Usa solo le informazioni fornite. Non inventare dettagli.',
-  ].join(' ');
-
-  // --- Facts formatted as key-value lines ---
-  const lines = facts
-    .filter((f) => f.name)
-    .map((f) => {
-      const anno = f.year || 'sconosciuto';
-      const fatto = f.description || 'nessuna descrizione disponibile';
-      // Truncate individual descriptions to prevent one long entry dominating
-      const fattoTrimmed = fatto.length > 180
-        ? fatto.slice(0, fatto.lastIndexOf(' ', 180)) + '…'
-        : fatto;
-      return `Luogo: ${f.name}, Anno: ${anno}, Fatto: ${fattoTrimmed}`;
-    });
-
-  const factsBlock = lines.join('\n');
-  const fullPrompt = `${SYSTEM}\n\n${factsBlock}`;
-
-  // Truncate at a line boundary if over the cap (keeps the prompt well-formed)
-  if (fullPrompt.length <= AI_INPUT_MAX_CHARS) return fullPrompt;
-
-  const truncated = fullPrompt.slice(0, AI_INPUT_MAX_CHARS);
-  const lastNewline = truncated.lastIndexOf('\n');
-  return lastNewline > AI_INPUT_MAX_CHARS * 0.6
-    ? truncated.slice(0, lastNewline)
-    : truncated;
 }
 
 class RadarManager {
@@ -203,9 +111,6 @@ class RadarManager {
     /** AbortController for the current in-flight SPARQL request. */
     this._abortController = null;
 
-    /** Current pending AI request id (for cancellation). */
-    this._pendingAIId = null;
-
     /** Whether the radar is actively running. */
     this._active = false;
 
@@ -215,8 +120,21 @@ class RadarManager {
     /** Whether we are currently mid-scan (debounce flag). */
     this._scanning = false;
 
-    /** Discovery made while backgrounded, awaiting foreground narration. */
+    /** Discovery made while backgrounded, awaiting foreground reveal. */
     this._pendingReveal = null;
+
+    /** Facts of the reveal currently on screen (for live narration swaps). */
+    this._shownFacts = null;
+
+    // When the engine finishes a validated generation, swap it into the
+    // panel if that place is currently shown (description → narration).
+    narrationEngine.onReady((qid, text) => {
+      const fact = this._shownFacts?.find((f) => f.qid === qid);
+      if (!fact) return;
+      fact.narration = text;
+      fact.narrationSource = 'generated';
+      this.radarPanel.updateNarration?.(qid, text);
+    });
   }
 
   // =========================================================================
@@ -233,7 +151,6 @@ class RadarManager {
 
     this._unsubscribe = geo.onPositionUpdate((pos) => this._onPosition(pos));
 
-    // Show radar ring at a default position until first GPS fix comes in
     console.log('[RadarManager] Radar started');
   }
 
@@ -276,9 +193,9 @@ class RadarManager {
 
   /**
    * Re-run the scan pipeline for a discovery made while backgrounded
-   * (or for the coordinates carried by a tapped notification). The Wikidata
-   * layer answers from cache, so this is effectively "run the AI narration
-   * that was skipped and slide the panel up".
+   * (or for the coordinates carried by a tapped notification). Both the
+   * Wikidata layer and the narration pack answer from cache/bundle, so the
+   * reveal is instant.
    *
    * @param {{lat:number, lng:number}} [target] - from a notification tap;
    *        falls back to the internally parked pending reveal.
@@ -306,6 +223,9 @@ class RadarManager {
     // Update the live radar ring on the map
     this.mapView.showRadarRing(lat, lon, this._radiusKm * 1000);
 
+    // Predictive narration (PASS devices only; inert otherwise)
+    narrationEngine.notifyPosition(pos);
+
     // Distance gate — only scan if user has moved enough
     if (this._lastScanPos) {
       const distance = Geolocation.calculateDistance(
@@ -325,7 +245,7 @@ class RadarManager {
   // =========================================================================
 
   /**
-   * Execute the full scan pipeline: SPARQL → AI → UI.
+   * Execute the full scan pipeline: SPARQL → narration lookup → UI.
    * Cancels any previously in-flight scan first.
    * @param {number} lat
    * @param {number} lng
@@ -354,10 +274,9 @@ class RadarManager {
 
       if (signal.aborted) return;
 
-      if (!facts || facts.length < MIN_FACTS_FOR_AI) {
-        console.log(`[RadarManager] Not enough facts (${facts?.length ?? 0}), skipping AI`);
+      if (!facts || facts.length < MIN_FACTS_FOR_REVEAL) {
+        console.log(`[RadarManager] Not enough facts (${facts?.length ?? 0}) for a reveal`);
         this.radarPanel.showNoData();
-        this._scanning = false;
         return;
       }
 
@@ -367,9 +286,8 @@ class RadarManager {
       const gridKey = `${lat.toFixed(2)}_${lng.toFixed(2)}`;
 
       // --- Step 2: gamification + haptic/notification ---
-      // The discovery is CONFIRMED here (facts in hand), before the AI runs:
-      // trophies and the pocket buzz must not depend on narration succeeding,
-      // and the background path never reaches the AI at all.
+      // The discovery is CONFIRMED here (facts in hand): trophies and the
+      // pocket buzz never depend on what text ends up on the card.
       achievementManager.recordDiscoveries(facts).catch((err) => {
         console.warn('[RadarManager] Achievement update failed:', err);
       });
@@ -381,60 +299,63 @@ class RadarManager {
         genre,
         count: facts.length,
         lat, lng, gridKey,
-      }).catch(() => {});
+      }).catch(() => { });
 
       // --- Step 3: background short-circuit ---
-      // With the screen locked the WebView is throttled: running mt5-small
-      // there wastes battery for a card nobody sees. Park the reveal; app.js
-      // calls resumePendingReveal() on the next foreground/notification tap,
-      // which re-enters this pipeline and hits the query cache.
+      // No point sliding a panel up under a locked screen. Park the reveal;
+      // app.js calls resumePendingReveal() on foreground/notification tap.
       if (document.visibilityState !== 'visible') {
-        console.log('[RadarManager] App backgrounded — narration deferred');
+        console.log('[RadarManager] App backgrounded — reveal deferred');
         this._pendingReveal = { lat, lng };
-        this._scanning = false;
         return;
       }
 
-      // --- Step 4: AI narration with genre-matched persona ---
-      const rawText = buildAIInput(facts, genre);
+      // --- Step 4: narration lookup — pre-generated pack, per-place cascade ---
+      // ZERO generation at runtime. For EACH place, by Q-id:
+      //   pack narration → raw Wikidata description → nothing.
+      const packEntries = await narrationPack.getNarrationsFor(lat, lng);
+      if (signal.aborted) return;
 
-      await new Promise((resolve, reject) => {
-        // Cancel previous AI request if any
-        if (this._pendingAIId) {
-          aiWorkerBus.cancel(this._pendingAIId);
-          this._pendingAIId = null;
+      let curatedCount = 0;
+      const covered = new Set();
+      for (const f of facts) {
+        const entry = packEntries[f.qid];
+        const generated = entry?.text ? null : await narrationEngine.getCached(f.qid);
+        if (entry?.text) {
+          f.narration = entry.text;
+          f.narrationSource = 'pack';
+          covered.add(f.qid);
+          curatedCount++;
+        } else if (generated) {
+          f.narration = generated;
+          f.narrationSource = 'generated';
+          covered.add(f.qid);
+          curatedCount++;
+        } else if (f.description) {
+          f.narration = f.description;
+          f.narrationSource = 'wikidata';
+        } else {
+          f.narration = null;
+          f.narrationSource = null;
         }
+      }
+      if (signal.aborted) return;
 
-        if (signal.aborted) {
-          reject(new DOMException('Aborted', 'AbortError'));
-          return;
-        }
+      // Headline for the card: nearest place with a curated narration, else
+      // nearest with any text, else the generic area template. NEVER blocked
+      // on generation — descriptions show instantly, narrations swap in.
+      const headline =
+        facts.find((f) => f.narrationSource === 'pack' || f.narrationSource === 'generated')?.narration ||
+        facts.find((f) => f.narration)?.narration ||
+        templateNarrative(facts, genre);
 
-        this._pendingAIId = aiWorkerBus.summarize(rawText, {
-          idPrefix: 'radar',
-          onProgress: (evt) => {
-            if (signal.aborted) return;
-            this.radarPanel.onAIProgress(evt);
-          },
-          onResult: (summary) => {
-            this._pendingAIId = null;
-            if (signal.aborted) { resolve(); return; }
-            this._onAIResult(summary, facts, genre, lat, lng);
-            resolve();
-          },
-          onError: (err) => {
-            this._pendingAIId = null;
-            if (signal.aborted) { resolve(); return; }
-            // AI failures NEVER reach the panel as errors: the facts are in
-            // hand, so narrate them with the deterministic template instead.
-            // (The bus already degrades worker failures to templates itself;
-            // this guards the panel even against caller-side error paths.)
-            console.warn('[RadarManager] AI failed — rendering template narrative:', err?.message);
-            this._onAIResult(templateNarrative(facts, genre), facts, genre, lat, lng);
-            resolve();
-          },
-        });
-      });
+      console.log(`[RadarManager] Reveal: ${curatedCount}/${facts.length} curated narration(s), instant`);
+      this._shownFacts = facts;
+      this._onReveal(headline, facts, genre, lat, lng);
+
+      // On-device generation for uncovered places, closest-first (inert for
+      // Archivio devices; cancelable; validated; cached per Q-id).
+      narrationEngine.queueForFacts(facts, { lat, lng }, { skipQids: covered });
 
     } catch (err) {
       if (err.name === 'AbortError') {
@@ -444,22 +365,19 @@ class RadarManager {
       console.error('[RadarManager] Scan error:', err);
       this.radarPanel.showError(err.message);
     } finally {
-      if (!signal?.aborted) {
-        this._scanning = false;
-      }
+      this._scanning = false;
     }
   }
 
   /**
-   * Called when the AI worker returns a summary.
-   * @param {string} summary
-   * @param {Array}  facts
-   * @param {string} genre - dominant narrative genre of the area
+   * Deliver the reveal to the panel.
+   * @param {string} summary - headline narration text
+   * @param {Array}  facts   - enriched with .narration / .narrationSource
+   * @param {string} genre   - dominant narrative genre of the area
    * @param {number} lat
    * @param {number} lng
    */
-  _onAIResult(summary, facts, genre, lat, lng) {
-    console.log('[RadarManager] AI result received');
+  _onReveal(summary, facts, genre, lat, lng) {
     this.radarPanel.showResult({ summary, facts, genre, lat, lng });
   }
 
@@ -471,10 +389,6 @@ class RadarManager {
     if (this._abortController) {
       this._abortController.abort();
       this._abortController = null;
-    }
-    if (this._pendingAIId) {
-      aiWorkerBus.cancel(this._pendingAIId);
-      this._pendingAIId = null;
     }
     this._scanning = false;
   }

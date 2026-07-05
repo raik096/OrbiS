@@ -26,14 +26,7 @@ const CHANNEL_ID = 'orbis-discoveries';
 /** Minimum interval between notifications for the SAME grid cell. */
 const DEBOUNCE_MS = 10 * 60 * 1000;
 
-/** Italian genre labels for notification copy (mirrors radar-panel.js). */
-const GENRE_LABELS = {
-  war:       '⚔️ Cronaca di guerra',
-  biography: '🖋️ Vite illustri',
-  love:      '💞 Amori e dinastie',
-  folklore:  '🌙 Miti e leggende',
-  heritage:  '🏛️ Patrimonio storico',
-};
+import { genreLabel } from './genre-labels.js';
 
 function isNative() {
   return Capacitor.isNativePlatform();
@@ -143,7 +136,17 @@ class NotificationManager {
     if (Date.now() - last < DEBOUNCE_MS) return false;
     this._lastNotified.set(gridKey, Date.now());
 
-    const genreLabel = GENRE_LABELS[genre] || GENRE_LABELS.heritage;
+    // Lazy prune: when the debounce map grows large, evict entries that are
+    // already past their debounce window and would never block a notification.
+    if (this._lastNotified.size > 200) {
+      const cutoff = Date.now() - DEBOUNCE_MS;
+      for (const [k, t] of this._lastNotified) {
+        if (t < cutoff) this._lastNotified.delete(k);
+      }
+    }
+
+    const g = genreLabel(genre);
+    const genreText = `${g.icon} ${g.label}`;
     const others = count > 1 ? ` e altri ${count - 1} luoghi` : '';
 
     try {
@@ -152,7 +155,7 @@ class NotificationManager {
           id: notificationIdFor(gridKey),
           channelId: CHANNEL_ID,
           title: `👻 ${areaName}`,
-          body: `${genreLabel} — hai scoperto ${areaName}${others}. Tocca per rivelare la storia.`,
+          body: `${genreText} — hai scoperto ${areaName}${others}. Tocca per rivelare la storia.`,
           extra: { lat, lng, genre, gridKey },   // consumed by onTap → radar panel
         }],
       });

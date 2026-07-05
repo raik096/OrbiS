@@ -42,8 +42,13 @@ const LANG_PRIORITY = 'it,en';
  */
 const RESULT_LIMIT = 20;
 
-/** Wide search radius for findNearestEvent — "the radar is never empty". */
-const NEAREST_SEARCH_RADIUS_KM = 50;
+/**
+ * Staged search radii for findNearestEvent — "the radar is never empty".
+ * A single 50 km around-query is too expensive for WDQS in sparse areas
+ * (measured: 15 s timeout in rural Tuscany); small stages answer fast near
+ * civilization and only the rare true void pays for the wide pass.
+ */
+const NEAREST_SEARCH_STAGES_KM = [10, 25, 50];
 
 /** Retry config */
 const MAX_RETRIES = 3;
@@ -149,7 +154,7 @@ export function classifyGenre(typeQids, name, description) {
  * @param {number} limit
  * @returns {string}
  */
-function buildQuery(lat, lng, radiusKm, limit = RESULT_LIMIT) {
+export function buildQuery(lat, lng, radiusKm, limit = RESULT_LIMIT) {
   return `
 SELECT ?item ?itemLabel ?itemDescription ?dist ?type ?location ?inception ?pointInTime ?partOf ?partOfLabel WHERE {
   SERVICE wikibase:around {
@@ -255,7 +260,7 @@ function parseYear(rawDate) {
  * @param {Object} data - raw SPARQL JSON response
  * @returns {Array<{qid, name, description, year, lat, lng, distM, partOf, genre}>}
  */
-function parseBindings(data) {
+export function parseBindings(data) {
   const bindings = data?.results?.bindings;
   if (!Array.isArray(bindings)) return [];
 
@@ -356,7 +361,14 @@ function cachedQuery(key, sparql, signal) {
       return facts;
     } catch (err) {
       _memoryCache.delete(key); // failed entry must be retried next time
-      if (err.name === 'AbortError') throw err; // clean cancellation
+      if (err.name === 'AbortError') {
+        // Don't propagate AbortError through a shared promise: a second caller
+        // sharing this in-flight promise has its own (non-aborted) signal and
+        // should receive [] rather than an error it never requested. The first
+        // caller's own `if (signal.aborted) return` checks in _runScan are the
+        // clean-cancellation path for that caller.
+        return [];
+      }
       console.error('[RadarQuery] query failed:', err);
       return []; // robustness contract: never throw network errors to the UI
     }
@@ -400,13 +412,19 @@ export async function fetchGhostsOfHistory(lat, lng, radiusKm = 0.5, signal = nu
  */
 export async function findNearestEvent(lat, lng, signal = null) {
   const cell = geohash(lat, lng, CACHE_GEOHASH_PRECISION);
-  const key = `nearest_${cell}`;
 
+  // Staged expansion: each stage caches under its own key, so a cell whose
+  // 10 km stage succeeded never re-runs the wider (expensive) passes.
   // LIMIT 5, not 1: rows are (item × type × partOf) combinations, and the
   // closest item can be dropped in parsing if label-less — a few spares
   // guarantee a usable result without widening the payload meaningfully.
-  const facts = await cachedQuery(key, buildQuery(lat, lng, NEAREST_SEARCH_RADIUS_KM, 5), signal);
-  const event = facts[0];
+  let event = null;
+  for (const radiusKm of NEAREST_SEARCH_STAGES_KM) {
+    const facts = await cachedQuery(
+      `nearest_${cell}_${radiusKm}`, buildQuery(lat, lng, radiusKm, 5), signal);
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (facts[0]) { event = facts[0]; break; }
+  }
   if (!event) return null;
 
   // Bearing needs coordinates; SPARQL dist is authoritative but we recompute
